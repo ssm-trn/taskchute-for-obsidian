@@ -6,6 +6,9 @@
  */
 
 import { App, Modal } from 'obsidian';
+import { t } from '../../../i18n';
+import { createElCompat } from '../../../ui/components/domCompat';
+import { createModalFooter } from '../../../ui/components/modalFooter';
 
 export interface ReminderNotificationModalOptions {
   taskName: string;
@@ -13,40 +16,6 @@ export interface ReminderNotificationModalOptions {
   taskPath: string;
   onClose?: () => void;
 }
-
-type CreateElOptions = {
-  cls?: string | string[];
-  text?: string;
-  type?: 'button' | 'reset' | 'submit';
-};
-
-const createElCompat = <K extends keyof HTMLElementTagNameMap>(
-  parent: HTMLElement,
-  tag: K,
-  options?: CreateElOptions
-): HTMLElementTagNameMap[K] => {
-  const maybeCreateEl = (
-    parent as HTMLElement & {
-      createEl?: (tagName: string, options?: Record<string, unknown>) => HTMLElement;
-    }
-  ).createEl;
-  if (typeof maybeCreateEl === 'function') {
-    return maybeCreateEl.call(parent, tag, options as Record<string, unknown>) as HTMLElementTagNameMap[K];
-  }
-  const element = document.createElement(tag);
-  if (options?.cls) {
-    const classes = Array.isArray(options.cls) ? options.cls : [options.cls];
-    element.classList.add(...classes);
-  }
-  if (options?.text !== undefined) {
-    element.textContent = options.text;
-  }
-  if (options?.type !== undefined && 'type' in element) {
-    (element as HTMLButtonElement).type = options.type;
-  }
-  parent.appendChild(element);
-  return element;
-};
 
 export class ReminderNotificationModal extends Modal {
   private readonly taskName: string;
@@ -91,6 +60,10 @@ export class ReminderNotificationModal extends Modal {
     return this.beingDisplayed;
   }
 
+  private tv(key: string, fallback: string, vars?: Record<string, string | number>): string {
+    return t(`reminder.notification.${key}`, fallback, vars);
+  }
+
   onOpen(): void {
     this.beingDisplayed = true;
     const { contentEl, modalEl } = this;
@@ -104,44 +77,39 @@ export class ReminderNotificationModal extends Modal {
       }
     }
 
-    modalEl?.classList.add('taskchute-reminder-modal');
+    modalEl?.classList.add('taskchute-modal', 'taskchute-modal--no-close', 'taskchute-reminder-modal');
 
     // Header
-    const header = createElCompat(contentEl, 'div', { cls: 'reminder-modal-header' });
-    createElCompat(header, 'h3', { text: 'リマインダー' });
+    const header = createElCompat(contentEl, 'div', { cls: 'modal-header' });
+    createElCompat(header, 'h3', { text: this.tv('title', 'Reminder') });
 
     // Task info
-    const taskInfo = createElCompat(contentEl, 'div', { cls: 'reminder-modal-content' });
-    createElCompat(taskInfo, 'p', {
-      cls: 'reminder-task-name',
+    createElCompat(contentEl, 'p', {
+      cls: 'modal-message',
       text: this.taskName,
     });
-    createElCompat(taskInfo, 'p', {
-      cls: 'reminder-message',
-      text: `まもなく開始 (${this.scheduledTime})`,
+    createElCompat(contentEl, 'p', {
+      cls: 'modal-description',
+      text: this.tv('startingSoon', 'Starting soon ({time})', { time: this.scheduledTime }),
     });
 
-    // Buttons
-    const buttonGroup = createElCompat(contentEl, 'div', { cls: 'reminder-button-group' });
-
-    const openFileButton = createElCompat(buttonGroup, 'button', {
-      type: 'button',
-      cls: ['form-button', 'create'],
-      text: 'ファイルを開く',
-    });
-    openFileButton.addEventListener('click', () => {
-      this.openTaskFile();
-      this.close();
-    });
-
-    const closeButton = createElCompat(buttonGroup, 'button', {
-      type: 'button',
-      cls: ['form-button', 'cancel'],
-      text: '閉じる',
-    });
-    closeButton.addEventListener('click', () => {
-      this.close();
-    });
+    createModalFooter(contentEl, [
+      {
+        text: t('common.close', 'Close'),
+        role: 'cancel',
+        onClick: () => {
+          this.close();
+        },
+      },
+      {
+        text: this.tv('openFile', 'Open file'),
+        role: 'primary',
+        onClick: () => {
+          this.openTaskFile();
+          this.close();
+        },
+      },
+    ]);
   }
 
   onClose(): void {
@@ -156,7 +124,7 @@ export class ReminderNotificationModal extends Modal {
       }
     }
 
-    this.modalEl?.classList.remove('taskchute-reminder-modal');
+    this.modalEl?.classList.remove('taskchute-modal', 'taskchute-modal--no-close', 'taskchute-reminder-modal');
 
     // Call the onClose callback
     this.onCloseCallback?.();

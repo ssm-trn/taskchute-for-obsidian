@@ -1,6 +1,7 @@
-import { App, EventRef, ItemView, Notice, TFile, WorkspaceLeaf } from 'obsidian'
+import { EventRef, ItemView, Notice, TFile, WorkspaceLeaf } from 'obsidian'
 
 import type { TaskChutePluginLike } from '../../types'
+import { applyIcon } from '../icons'
 import {
   ProjectBoardItem,
   ProjectBoardStatus,
@@ -89,11 +90,7 @@ export class ProjectBoardView extends ItemView {
   }
 
   getDisplayText(): string {
-    const appWithI18n = this.plugin?.app as App & { i18n?: { translate?: (key: string) => string | undefined } }
-    return appWithI18n?.i18n?.translate?.('navigation.projects')
-      ?? this.plugin?.settings?.languageOverride === 'ja'
-        ? 'プロジェクト'
-        : 'Projects'
+    return this.translate('navigation.projects', 'Projects')
   }
 
   async onOpen(): Promise<void> {
@@ -159,17 +156,17 @@ export class ProjectBoardView extends ItemView {
       return
     }
 
-    const header = container.createEl('div', { cls: 'project-board-view__header' })
+    const header = container.createDiv( { cls: 'project-board-view__header' })
     header.createEl('h2', { text: this.translate('projectBoard.heading', 'Project list') })
 
-    const body = container.createEl('div', {
+    const body = container.createDiv( {
       cls: 'project-board-view__body',
       attr: { 'data-layout': 'fixed' },
     })
-    const columnsWrapper = body.createEl('div', { cls: 'project-board-columns' })
+    const columnsWrapper = body.createDiv( { cls: 'project-board-columns' })
 
     this.statusDefs.forEach((definition) => {
-      const column = columnsWrapper.createEl('div', {
+      const column = columnsWrapper.createDiv( {
         cls: 'project-board-column',
         attr: { 'data-status': definition.id },
       })
@@ -181,20 +178,20 @@ export class ProjectBoardView extends ItemView {
   }
 
   private renderColumnHeader(parent: HTMLElement, definition: StatusDefinition): void {
-    const header = parent.createEl('div', { cls: 'project-board-column__header' })
-    header.createEl('span', { cls: 'project-board-column__title', text: definition.label })
+    const header = parent.createDiv( { cls: 'project-board-column__header' })
+    header.createSpan( { cls: 'project-board-column__title', text: definition.label })
 
-    const actions = header.createEl('div', { cls: 'project-board-column__actions' })
+    const actions = header.createDiv( { cls: 'project-board-column__actions' })
     const addButton = actions.createEl('button', {
       cls: 'project-board-button project-board-button--add',
-      text: '+',
       attr: { 'aria-label': this.translate('projectBoard.actions.addProject', 'Add new project') },
     })
+    applyIcon(addButton, 'plus')
     addButton.addEventListener('click', () => this.handleCreateProject(definition.id))
   }
 
   private renderColumnCards(parent: HTMLElement, status: ProjectBoardStatus): void {
-    const list = parent.createEl('div', {
+    const list = parent.createDiv( {
       cls: 'project-board-column__cards',
       attr: { 'data-scroll-region': 'cards' },
     })
@@ -245,7 +242,7 @@ export class ProjectBoardView extends ItemView {
   }
 
   private renderColumnFooter(parent: HTMLElement, status: ProjectBoardStatus): void {
-    const footer = parent.createEl('div', { cls: 'project-board-column__footer' })
+    const footer = parent.createDiv( { cls: 'project-board-column__footer' })
     const newButton = footer.createEl('button', {
       cls: 'project-board-column__new',
       text: this.translate('projectBoard.newProject', '＋ New project'),
@@ -261,13 +258,13 @@ export class ProjectBoardView extends ItemView {
   }
 
   private renderFolderUnset(parent: HTMLElement): void {
-    const wrapper = parent.createEl('div', { cls: 'project-board-view__message' })
+    const wrapper = parent.createDiv( { cls: 'project-board-view__message' })
     wrapper.createEl('h3', { text: this.translate('projectBoard.errors.folderUnsetTitle', 'Project folder not configured') })
     wrapper.createEl('p', { text: this.translate('projectBoard.errors.folderUnsetBody', 'Open settings and choose a folder for your project notes before using the project board.') })
   }
 
   private renderGenericError(parent: HTMLElement, error: Error): void {
-    const wrapper = parent.createEl('div', { cls: 'project-board-view__message' })
+    const wrapper = parent.createDiv( { cls: 'project-board-view__message' })
     wrapper.createEl('h3', { text: this.translate('projectBoard.errors.genericTitle', 'Unable to load projects') })
     wrapper.createEl('p', { text: error.message })
   }
@@ -281,6 +278,7 @@ export class ProjectBoardView extends ItemView {
       submitText: submitLabel,
       cancelText: t('common.cancel', 'Cancel'),
       closeLabel: this.translate('common.close', 'Close'),
+      app: this.app,
     })
 
     const { form, input, submitButton, close } = modal
@@ -328,10 +326,9 @@ export class ProjectBoardView extends ItemView {
 
       const workspace = this.app.workspace
       const workspaceWithSplit = workspace as { splitActiveLeaf?: (direction: 'vertical' | 'horizontal') => WorkspaceLeaf | null }
-      const splitFunction = workspaceWithSplit.splitActiveLeaf
       const rightLeaf: WorkspaceLeaf | null =
-        typeof splitFunction === 'function'
-          ? (splitFunction.call(workspace, 'vertical') as WorkspaceLeaf | null)
+        typeof workspaceWithSplit.splitActiveLeaf === 'function'
+          ? workspaceWithSplit.splitActiveLeaf('vertical')
           : workspace.getLeaf('split')
 
       if (!rightLeaf) {
@@ -779,11 +776,21 @@ export class ProjectBoardView extends ItemView {
 
     await new Promise<void>((resolve) => {
       let timer: number | null = null
+      let timerWindow: Window | null = null
       let ref: EventRef | null = null
 
       const cleanup = () => {
-        if (ref) metadata.offref(ref)
-        if (timer) window.clearTimeout(timer)
+        if (ref) {
+          metadata.offref(ref)
+          ref = null
+        }
+        if (timer !== null) {
+          const timeout = timer
+          const timeoutWindow = timerWindow ?? activeWindow
+          timer = null
+          timerWindow = null
+          timeoutWindow.clearTimeout(timeout)
+        }
         resolve()
       }
 
@@ -795,7 +802,8 @@ export class ProjectBoardView extends ItemView {
       }
 
       ref = metadata.on('changed', handler)
-      timer = window.setTimeout(() => {
+      timerWindow = activeWindow
+      timer = timerWindow.setTimeout(() => {
         cleanup()
       }, timeout)
     })

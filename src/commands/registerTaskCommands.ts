@@ -120,15 +120,18 @@ class CommandRegistrarImpl implements CommandRegistrar {
   }
 
   private hasOwnBlockingModal(): boolean {
-    if (document.querySelector(".task-modal-overlay")) return true;
-    return Array.from(document.querySelectorAll(".modal")).some(
+    // Every dialog is an Obsidian `Modal` now, so `.modal` covers them all —
+    // including the comment, log and AI ones that the old overlay-class check
+    // never matched.
+    return Array.from(activeDocument.querySelectorAll(".modal")).some(
       (modal) => !modal.classList.contains("mod-command-palette"),
     );
   }
 
   private hasFocusedTextInputOutsideCommandPalette(): boolean {
-    const activeElement = document.activeElement;
-    if (!(activeElement instanceof HTMLElement)) return false;
+    const activeElement = activeDocument.activeElement;
+    const HTMLElementCtor = activeDocument.defaultView?.HTMLElement ?? HTMLElement;
+    if (!(activeElement instanceof HTMLElementCtor)) return false;
     if (activeElement.closest(".mod-command-palette")) return false;
 
     const tagName = activeElement.tagName.toLowerCase();

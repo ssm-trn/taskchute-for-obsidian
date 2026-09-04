@@ -7,7 +7,7 @@
  * - 復元は restoredAt タイムスタンプで記録
  * - マージ時は max(deletedAt, restoredAt) で勝敗決定
  */
-import type { DeletedInstance, DuplicatedInstance, HiddenRoutine, SlotOverrideEntry } from '../../types'
+import type { DeletedInstance, DuplicatedInstance, HiddenRoutine, RecipeProgressEntry, SlotOverrideEntry } from '../../types'
 
 export interface ConflictResolution<T> {
   merged: T[]
@@ -25,6 +25,12 @@ export interface SlotOverrideResolution {
 export interface OrdersResolution {
   merged: Record<string, number>
   meta: Record<string, { order: number; updatedAt: number }>
+  hasConflicts: boolean
+  conflictCount: number
+}
+
+export interface RecipeProgressResolution {
+  merged: Record<string, RecipeProgressEntry>
   hasConflicts: boolean
   conflictCount: number
 }
@@ -522,6 +528,95 @@ export function mergeOrders(
   }
 }
 
+export function mergeRecipeProgress(
+  local: Record<string, RecipeProgressEntry>,
+  remote: Record<string, RecipeProgressEntry>,
+): RecipeProgressResolution {
+  const merged: Record<string, RecipeProgressEntry> = {}
+  let conflictCount = 0
+  const keys = new Set([...Object.keys(local), ...Object.keys(remote)])
+
+  for (const key of keys) {
+    const localEntry = local[key]
+    const remoteEntry = remote[key]
+    if (!localEntry && remoteEntry) {
+      merged[key] = { ...remoteEntry }
+      continue
+    }
+    if (localEntry && !remoteEntry) {
+      merged[key] = { ...localEntry }
+      continue
+    }
+    if (!localEntry || !remoteEntry) {
+      continue
+    }
+
+    const localUpdatedAt = Number.isFinite(localEntry.updatedAt) ? localEntry.updatedAt : 0
+    const remoteUpdatedAt = Number.isFinite(remoteEntry.updatedAt) ? remoteEntry.updatedAt : 0
+    const localStepsUpdatedAt = Number.isFinite(localEntry.stepsUpdatedAt)
+      ? localEntry.stepsUpdatedAt as number
+      : localUpdatedAt
+    const remoteStepsUpdatedAt = Number.isFinite(remoteEntry.stepsUpdatedAt)
+      ? remoteEntry.stepsUpdatedAt as number
+      : remoteUpdatedAt
+    const localQualityUpdatedAt = Number.isFinite(localEntry.qualityChecksUpdatedAt)
+      ? localEntry.qualityChecksUpdatedAt as number
+      : localUpdatedAt
+    const remoteQualityUpdatedAt = Number.isFinite(remoteEntry.qualityChecksUpdatedAt)
+      ? remoteEntry.qualityChecksUpdatedAt as number
+      : remoteUpdatedAt
+    if (
+      localUpdatedAt !== remoteUpdatedAt ||
+      localStepsUpdatedAt !== remoteStepsUpdatedAt ||
+      localQualityUpdatedAt !== remoteQualityUpdatedAt ||
+      JSON.stringify(localEntry.checkedStepIds ?? []) !== JSON.stringify(remoteEntry.checkedStepIds ?? []) ||
+      JSON.stringify(localEntry.stepOrder ?? []) !== JSON.stringify(remoteEntry.stepOrder ?? []) ||
+      JSON.stringify(localEntry.completedAtByStepId ?? {}) !== JSON.stringify(remoteEntry.completedAtByStepId ?? {}) ||
+      JSON.stringify(localEntry.checkedQualityCheckIds ?? []) !== JSON.stringify(remoteEntry.checkedQualityCheckIds ?? []) ||
+      JSON.stringify(localEntry.qualityCheckOrder ?? []) !== JSON.stringify(remoteEntry.qualityCheckOrder ?? []) ||
+      JSON.stringify(localEntry.completedAtByQualityCheckId ?? {}) !==
+        JSON.stringify(remoteEntry.completedAtByQualityCheckId ?? {})
+    ) {
+      conflictCount++
+    }
+    const latestEntry = localUpdatedAt >= remoteUpdatedAt ? localEntry : remoteEntry
+    const stepsEntry = localStepsUpdatedAt >= remoteStepsUpdatedAt ? localEntry : remoteEntry
+    const qualityEntry = localQualityUpdatedAt >= remoteQualityUpdatedAt ? localEntry : remoteEntry
+    const mergedEntry: RecipeProgressEntry = {
+      ...latestEntry,
+      recipePath: latestEntry.recipePath,
+      checkedStepIds: [...(stepsEntry.checkedStepIds ?? [])],
+      stepsUpdatedAt: Math.max(localStepsUpdatedAt, remoteStepsUpdatedAt),
+      checkedQualityCheckIds: [...(qualityEntry.checkedQualityCheckIds ?? [])],
+      qualityChecksUpdatedAt: Math.max(localQualityUpdatedAt, remoteQualityUpdatedAt),
+      updatedAt: Math.max(localUpdatedAt, remoteUpdatedAt),
+    }
+
+    if (stepsEntry.stepOrder) mergedEntry.stepOrder = [...stepsEntry.stepOrder]
+    else delete mergedEntry.stepOrder
+    if (stepsEntry.completedAtByStepId) {
+      mergedEntry.completedAtByStepId = { ...stepsEntry.completedAtByStepId }
+    } else delete mergedEntry.completedAtByStepId
+
+    if (qualityEntry.qualityCheckOrder) {
+      mergedEntry.qualityCheckOrder = [...qualityEntry.qualityCheckOrder]
+    } else delete mergedEntry.qualityCheckOrder
+    if (qualityEntry.completedAtByQualityCheckId) {
+      mergedEntry.completedAtByQualityCheckId = {
+        ...qualityEntry.completedAtByQualityCheckId,
+      }
+    } else delete mergedEntry.completedAtByQualityCheckId
+
+    merged[key] = mergedEntry
+  }
+
+  return {
+    merged,
+    hasConflicts: conflictCount > 0,
+    conflictCount,
+  }
+}
+
 /**
  * DuplicatedInstances のマージ
  * instanceId ベースで重複排除し、削除済みインスタンスを抑制
@@ -559,7 +654,9 @@ export function mergeDuplicatedInstances(
     a.createdMillis === b.createdMillis &&
     a.restoredAt === b.restoredAt &&
     a.slotKey === b.slotKey &&
-    a.originalSlotKey === b.originalSlotKey
+    a.originalSlotKey === b.originalSlotKey &&
+    a.scheduledTime === b.scheduledTime &&
+    a.reminderTime === b.reminderTime
 
   for (const item of local) {
     if (item?.instanceId) {

@@ -23,11 +23,27 @@ jest.mock('obsidian', () => {
 })
 
 describe('ProjectBoardView', () => {
-  type MutableView = ProjectBoardView & {
+  /** Private members of ProjectBoardView driven directly by these tests. */
+  type MutableView = {
     items: ProjectBoardItem[]
     statusDefs: Array<{ id: ProjectBoardStatus; label: string }>
     render: () => void
   }
+  type TimeoutWindow = Window & {
+    setTimeout: jest.Mock<number, [TimerHandler, number?]>
+    clearTimeout: jest.Mock<void, [number]>
+  }
+
+  const setActiveWindow = (win: Window): void => {
+    ;(globalThis as typeof globalThis & { activeWindow: Window }).activeWindow = win
+  }
+
+  const createTimeoutWindow = (timeoutId: number): TimeoutWindow => (
+    {
+      setTimeout: jest.fn(() => timeoutId),
+      clearTimeout: jest.fn(),
+    } as unknown as TimeoutWindow
+  )
 
   const flushMicrotasks = () => new Promise<void>((resolve) => {
     void Promise.resolve().then(() => resolve())
@@ -82,7 +98,7 @@ describe('ProjectBoardView', () => {
       addClass?: (cls: string) => void
       empty?: () => void
     }
-    typed.createEl = function (this: HTMLElement, tag: string, options: Record<string, unknown> = {}) {
+    typed.createEl = (function (this: HTMLElement, tag: string, options: Record<string, unknown> = {}) {
       const node = document.createElement(tag)
       if (options.cls) node.className = options.cls as string
       if (options.text) node.textContent = options.text as string
@@ -94,7 +110,7 @@ describe('ProjectBoardView', () => {
       attachCreateEl(node)
       this.appendChild(node)
       return node
-    }
+    }) as unknown as HTMLElement['createEl']
     typed.addClass = function (this: HTMLElement, cls: string) {
       this.classList.add(cls)
     }
@@ -143,7 +159,7 @@ describe('ProjectBoardView', () => {
     ]
 
     const { view } = createView({ items })
-    const mutable = view as MutableView
+    const mutable = view as unknown as MutableView
     mutable.items = items
     mutable.statusDefs = [
       { id: 'todo', label: 'To Do' },
@@ -160,7 +176,7 @@ describe('ProjectBoardView', () => {
   test('always shows all status columns without menu button', () => {
     const items = [createItem('todo', 'Alpha'), createItem('in-progress', 'Beta')]
     const { view } = createView({ items })
-    const mutable = view as MutableView
+    const mutable = view as unknown as MutableView
     mutable.items = items
     mutable.statusDefs = [
       { id: 'todo', label: 'To Do' },
@@ -179,7 +195,7 @@ describe('ProjectBoardView', () => {
   test('limits cards per column until load more is clicked', () => {
     const items = Array.from({ length: 12 }, (_, index) => createItem('todo', `Project ${index + 1}`))
     const { view } = createView({ items })
-    const mutable = view as MutableView
+    const mutable = view as unknown as MutableView
     mutable.items = items
     mutable.statusDefs = [
       { id: 'todo', label: 'To Do' },
@@ -206,7 +222,7 @@ describe('ProjectBoardView', () => {
   test('reserves fixed-height body and scrollable card regions', () => {
     const items = Array.from({ length: 15 }, (_, index) => createItem('in-progress', `Project ${index + 1}`))
     const { view } = createView({ items })
-    const mutable = view as MutableView
+    const mutable = view as unknown as MutableView
     mutable.items = items
     mutable.statusDefs = [
       { id: 'todo', label: 'To Do' },
@@ -235,7 +251,7 @@ describe('ProjectBoardView', () => {
       createProjectResult: createdItem,
       loadProjectItems,
     })
-    const mutable = view as MutableView
+    const mutable = view as unknown as MutableView
     mutable.items = []
     mutable.statusDefs = [
       { id: 'todo', label: 'To Do' },
@@ -254,7 +270,7 @@ describe('ProjectBoardView', () => {
     expect(addButton).not.toBeNull()
     addButton.click()
 
-    const overlay = document.querySelector('.task-modal-overlay') as HTMLElement
+    const overlay = document.querySelector('.modal-container') as HTMLElement
     const form = overlay.querySelector('form') as HTMLFormElement
     const input = overlay.querySelector('input') as HTMLInputElement
     input.value = 'New project'
@@ -280,8 +296,55 @@ describe('ProjectBoardView', () => {
     expect(scheduleMetadataRefresh).toHaveBeenCalledWith(createdItem.path, 'in-progress')
   })
 
+  test('clears metadata sync timeout on the same Window that created it', async () => {
+    const originalActiveWindow = activeWindow
+    const sourceWindow = createTimeoutWindow(789)
+    const focusedWindow = createTimeoutWindow(456)
+    const file = new TFile()
+    file.path = 'Projects/Alpha.md'
+    let cachedStatus: ProjectBoardStatus = 'todo'
+    let changedHandler: ((changedFile: TFile) => void) | null = null
+    const eventRef = { unload: jest.fn() }
+    const metadataCache = {
+      getCache: jest.fn(() => ({ frontmatter: { status: cachedStatus } })),
+      on: jest.fn((_eventName: string, handler: (changedFile: TFile) => void) => {
+        changedHandler = handler
+        return eventRef
+      }),
+      offref: jest.fn(),
+    }
+    const { view, plugin } = createView({})
+    ;(plugin.app as unknown as { metadataCache: typeof metadataCache }).metadataCache = metadataCache
+    view.app = plugin.app
+
+    try {
+      setActiveWindow(sourceWindow)
+      const waitPromise = (view as unknown as {
+        waitForMetadataSync: (
+          path: string,
+          status: ProjectBoardStatus,
+          timeout?: number,
+        ) => Promise<void>
+      }).waitForMetadataSync(file.path, 'done', 2000)
+
+      expect(sourceWindow.setTimeout).toHaveBeenCalledWith(expect.any(Function), 2000)
+      expect(changedHandler).not.toBeNull()
+
+      cachedStatus = 'done'
+      setActiveWindow(focusedWindow)
+      ;(changedHandler as ((changedFile: TFile) => void) | null)?.(file)
+      await waitPromise
+
+      expect(metadataCache.offref).toHaveBeenCalledWith(eventRef)
+      expect(sourceWindow.clearTimeout).toHaveBeenCalledWith(789)
+      expect(focusedWindow.clearTimeout).not.toHaveBeenCalled()
+    } finally {
+      setActiveWindow(originalActiveWindow)
+    }
+  })
+
   describe('reloadItemsPreservingState', () => {
-    type ReloadableView = ProjectBoardView & {
+    type ReloadableView = {
       items: ProjectBoardItem[]
       optimisticItems: Map<string, { status: ProjectBoardStatus; order: number; updated: string; completed?: string }>
       reloadItemsPreservingState: () => boolean
@@ -353,7 +416,7 @@ describe('ProjectBoardView', () => {
       } as unknown as TaskChutePluginLike
 
       const leaf = { containerEl: document.createElement('div') } as unknown as WorkspaceLeaf
-      const view = new ProjectBoardView(leaf, plugin, { boardService: service }) as ReloadableView
+      const view = new ProjectBoardView(leaf, plugin, { boardService: service }) as unknown as ReloadableView
 
       // Set initial items
       view.items = initialItems
@@ -405,7 +468,7 @@ describe('ProjectBoardView', () => {
       } as unknown as TaskChutePluginLike
 
       const leaf = { containerEl: document.createElement('div') } as unknown as WorkspaceLeaf
-      const view = new ProjectBoardView(leaf, plugin, { boardService: service }) as ReloadableView
+      const view = new ProjectBoardView(leaf, plugin, { boardService: service }) as unknown as ReloadableView
 
       view.items = [itemE]
 

@@ -3,6 +3,16 @@ import TaskCompletionController, { TaskCompletionControllerHost } from '../../..
 import type { TaskInstance } from '../../../src/types'
 import { ProjectNoteSyncService } from '../../../src/features/project/services/ProjectNoteSyncService'
 
+const setActiveDocument = (doc: Document): void => {
+  ;(globalThis as typeof globalThis & { activeDocument: Document }).activeDocument = doc
+}
+
+/** The dialog's footer is Obsidian's standard button row now. */
+const modalButton = (doc: Document, text: string): HTMLButtonElement | undefined =>
+  Array.from(doc.querySelectorAll('.modal-button-container button')).find(
+    (button) => button.textContent === text,
+  ) as HTMLButtonElement | undefined
+
 jest.mock('obsidian', () => {
   const Actual = jest.requireActual('obsidian')
   return {
@@ -100,7 +110,7 @@ describe('TaskCompletionController', () => {
         fileManager: {
           processFrontMatter: jest.fn().mockResolvedValue(undefined),
         },
-      },
+      } as unknown as TaskCompletionControllerHost['app'],
       plugin: {
         pathManager: {
           getLogDataPath: () => 'LOGS',
@@ -176,9 +186,9 @@ describe('TaskCompletionController', () => {
     } as unknown as TaskInstance
 
     await controller.showTaskCompletionModal(inst)
-    const saveButton = document.querySelector('.taskchute-button-save') as HTMLButtonElement
+    const saveButton = modalButton(document, 'Save')
     expect(saveButton).toBeTruthy()
-    saveButton.click()
+    saveButton?.click()
     await new Promise((resolve) => setTimeout(resolve, 0))
     await Promise.resolve()
     expect(host.renderTaskList).toHaveBeenCalled()
@@ -186,6 +196,101 @@ describe('TaskCompletionController', () => {
     const syncInstance = SyncMock.mock.instances.at(-1)
     if (syncInstance && syncInstance.updateProjectNote) {
       expect(syncInstance.updateProjectNote).toHaveBeenCalled()
+    }
+  })
+
+  test('showTaskCompletionModal appends to the invocation document when initial comment load changes focus', async () => {
+    const originalActiveDocument = activeDocument
+    const sourceDoc = document.implementation.createHTMLDocument('source')
+    const focusedDoc = document.implementation.createHTMLDocument('focused')
+    const { host, storage, vault } = createHost()
+    storage.set('LOGS/2025-10-tasks.json', '')
+    let resolveRead: (value: string) => void = () => undefined
+    ;(vault.read as jest.Mock).mockImplementationOnce(() => new Promise<string>((resolve) => {
+      resolveRead = resolve
+    }))
+    const controller = new TaskCompletionController(host)
+    const inst = {
+      instanceId: 'inst-popout-open',
+      state: 'done',
+      task: {
+        path: 'TASKS/sample.md',
+        name: 'sample',
+      },
+    } as unknown as TaskInstance
+
+    try {
+      setActiveDocument(sourceDoc)
+      const openPromise = controller.showTaskCompletionModal(inst)
+      await Promise.resolve()
+
+      setActiveDocument(focusedDoc)
+      resolveRead(JSON.stringify({ taskExecutions: { '2025-10-09': [] } }))
+      await openPromise
+
+      expect(sourceDoc.querySelector('.taskchute-comment-modal')).not.toBeNull()
+      expect(focusedDoc.querySelector('.taskchute-comment-modal')).toBeNull()
+    } finally {
+      modalButton(sourceDoc, 'Cancel')?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      modalButton(focusedDoc, 'Cancel')?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      setActiveDocument(originalActiveDocument)
+    }
+  })
+
+  test('showTaskCompletionModal tears the dialog down in the document it opened in after an async save', async () => {
+    const originalActiveDocument = activeDocument
+    const sourceDoc = document.implementation.createHTMLDocument('source')
+    const focusedDoc = document.implementation.createHTMLDocument('focused')
+    const { host } = createHost()
+    const controller = new TaskCompletionController(host)
+    const inst = {
+      instanceId: 'inst-popout-save',
+      state: 'done',
+      task: {
+        path: 'TASKS/sample.md',
+        name: 'sample',
+      },
+    } as unknown as TaskInstance
+    let resolveSave: () => void = () => undefined
+    const savePending = new Promise<void>((resolve) => {
+      resolveSave = resolve
+    })
+    const privateController = controller as unknown as {
+      saveTaskComment: (
+        instance: TaskInstance,
+        payload: { comment: string; energy: number; focus: number },
+      ) => Promise<void>
+    }
+    const saveSpy = jest.spyOn(privateController, 'saveTaskComment').mockImplementation(async () => {
+      await savePending
+    })
+
+    try {
+      setActiveDocument(sourceDoc)
+      await controller.showTaskCompletionModal(inst)
+
+      expect(sourceDoc.querySelector('.modal-container')).not.toBeNull()
+
+      const saveButton = modalButton(sourceDoc, 'Save')
+      expect(saveButton).toBeTruthy()
+      saveButton?.click()
+      await Promise.resolve()
+
+      expect(saveSpy).toHaveBeenCalled()
+
+      // Focus moves to another window while the save is still in flight.
+      setActiveDocument(focusedDoc)
+      resolveSave()
+      await Promise.resolve()
+      await Promise.resolve()
+
+      // The dialog closes where it was opened, and never appears in the window
+      // that happened to gain focus meanwhile.
+      expect(sourceDoc.querySelector('.modal-container')).toBeNull()
+      expect(focusedDoc.querySelector('.modal-container')).toBeNull()
+    } finally {
+      setActiveDocument(originalActiveDocument)
+      saveSpy.mockRestore()
     }
   })
 })

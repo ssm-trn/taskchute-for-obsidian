@@ -68,7 +68,7 @@ describe('TaskTimeController', () => {
         fileManager: {
           processFrontMatter: jest.fn(),
         },
-      },
+      } as unknown as TaskTimeControllerHost['app'],
       renderTaskList: jest.fn(),
       reloadTasksAndRestore: jest.fn().mockResolvedValue(undefined),
       getInstanceDisplayTitle: jest.fn(() => 'Sample Task'),
@@ -92,7 +92,6 @@ describe('TaskTimeController', () => {
   beforeEach(() => {
     ;(Notice as unknown as jest.Mock).mockClear()
     ;(TimeEditPopup as unknown as jest.Mock).mockClear()
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
     _showMock.mockClear()
     ;(ScheduledTimeModal as unknown as jest.Mock).mockClear()
@@ -126,6 +125,24 @@ describe('TaskTimeController', () => {
     expect(Notice).toHaveBeenCalled()
   })
 
+  test('resetTaskToIdle awaits the running-instance stop lifecycle hook', async () => {
+    const onInstanceResetToIdle = jest.fn(async () => Promise.resolve())
+    const host = { ...createHost(), onInstanceResetToIdle }
+    const controller = new TaskTimeController(host)
+    const instance = {
+      task: { path: 'TASKS/source.md', frontmatter: {}, name: 'source' },
+      instanceId: 'source-1',
+      state: 'running',
+      slotKey: 'none',
+    } as TaskInstance
+
+    await controller.resetTaskToIdle(instance)
+
+    expect(onInstanceResetToIdle).toHaveBeenCalledWith(instance, {
+      wasRunning: true,
+    })
+  })
+
   test('showStartTimePopup creates TimeEditPopup and calls show', () => {
     const host = createHost()
     const controller = new TaskTimeController(host)
@@ -140,7 +157,6 @@ describe('TaskTimeController', () => {
     controller.showStartTimePopup(instance, anchor)
 
     expect((TimeEditPopup as unknown as jest.Mock)).toHaveBeenCalledTimes(1)
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
     expect(_showMock).toHaveBeenCalledTimes(1)
     const options = _showMock.mock.calls[0][0]
@@ -170,7 +186,6 @@ describe('TaskTimeController', () => {
 
       controller.showStartTimePopup(instance, anchor)
 
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
       const options = _showMock.mock.calls[0][0]
       options.onSave('10:00')
@@ -183,6 +198,42 @@ describe('TaskTimeController', () => {
     } finally {
       jest.useRealTimers()
     }
+  })
+
+  test('transitionToRunningWithStart still runs the start hook when running-state persistence rejects', async () => {
+    const persistenceError = new Error('running state failed')
+    const onInstanceStarted = jest.fn(async () => Promise.resolve())
+    const host = {
+      ...createHost(new Date('2025-10-09T00:00:00Z')),
+      onInstanceStarted,
+    }
+    ;(host.saveRunningTasksState as jest.Mock).mockRejectedValueOnce(
+      persistenceError,
+    )
+    const controller = new TaskTimeController(host)
+    const instance: TaskInstance = {
+      task: {
+        path: 'TASKS/sample.md',
+        frontmatter: {},
+        name: 'sample',
+        taskId: 'tc-task-sample',
+      },
+      instanceId: 'inst-start-persistence-failure',
+      state: 'idle',
+      slotKey: 'none',
+    } as TaskInstance
+    const transition = (controller as unknown as {
+      transitionToRunningWithStart: (
+        inst: TaskInstance,
+        startStr: string,
+      ) => Promise<void>
+    }).transitionToRunningWithStart.bind(controller)
+
+    await expect(transition(instance, '10:00')).rejects.toBe(persistenceError)
+
+    expect(instance.state).toBe('running')
+    expect(onInstanceStarted).toHaveBeenCalledWith(instance)
+    expect(host.renderTaskList).not.toHaveBeenCalled()
   })
 
   test('showStartTimePopup blocks future view date', () => {
@@ -241,6 +292,40 @@ describe('TaskTimeController', () => {
     expect(options.instance).toBe(instance)
     const modalInstance = modalMock.mock.results[0].value as { open: jest.Mock }
     expect(modalInstance.open).toHaveBeenCalledTimes(1)
+  })
+
+  test('showScheduledTimeEditModal wires scheduled time save hook', async () => {
+    const saveScheduledTime = jest.fn().mockResolvedValue(true)
+    const host = {
+      ...createHost(),
+      saveScheduledTime,
+    } as TaskTimeControllerHost & {
+      saveScheduledTime: jest.Mock<Promise<boolean>, [TaskInstance, string | undefined]>
+    }
+    const controller = new TaskTimeController(host)
+    const instance = {
+      state: 'idle',
+      task: {
+        path: 'Tasks/sample.md',
+        frontmatter: {},
+        name: 'sample',
+        taskId: 'tc-task-sample',
+      },
+    } as TaskInstance
+
+    controller.showScheduledTimeEditModal(instance)
+
+    const modalMock = ScheduledTimeModal as unknown as jest.Mock
+    const [options] = modalMock.mock.calls[0]
+    expect(options.host.saveScheduledTime).toEqual(expect.any(Function))
+
+    const handled = await options.host.saveScheduledTime(instance, '09:15', {
+      previousScheduledTime: '08:30',
+      nextScheduledTime: '09:15',
+    })
+
+    expect(handled).toBe(true)
+    expect(saveScheduledTime).toHaveBeenCalledWith(instance, '09:15')
   })
 
   test('updateInstanceTimes rolls stop time into next day when needed', async () => {
@@ -306,7 +391,8 @@ describe('TaskTimeController', () => {
   })
 
   test('updateInstanceTimes transitions running task to done when stop time is provided', async () => {
-    const host = createHost()
+    const onInstanceStopped = jest.fn(async () => Promise.resolve())
+    const host = { ...createHost(), onInstanceStopped }
     const controller = new TaskTimeController(host)
     const instance: TaskInstance = {
       task: {
@@ -334,6 +420,48 @@ describe('TaskTimeController', () => {
     expect(instance.stopTime?.getMinutes()).toBe(59)
     expect(host.executionLogService.saveTaskLog).toHaveBeenCalled()
     expect(host.saveRunningTasksState).toHaveBeenCalled()
+    expect(onInstanceStopped).toHaveBeenCalledWith(instance)
+  })
+
+  test('updateInstanceTimes still runs the stop hook when execution log persistence rejects', async () => {
+    const onInstanceStopped = jest.fn(async () => Promise.resolve())
+    const host = { ...createHost(), onInstanceStopped }
+    const logError = new Error('execution log failed')
+    ;(host.executionLogService.saveTaskLog as jest.Mock).mockRejectedValueOnce(
+      logError,
+    )
+    const controller = new TaskTimeController(host)
+    const instance: TaskInstance = {
+      task: {
+        path: 'TASKS/sample.md',
+        frontmatter: {},
+        name: 'sample',
+        taskId: 'tc-task-sample',
+      },
+      instanceId: 'inst-log-failure',
+      state: 'running',
+      slotKey: '8:00-12:00',
+      startTime: new Date(2025, 9, 10, 10, 0, 0, 0),
+    } as TaskInstance
+
+    jest
+      .spyOn(host, 'calculateCrossDayDuration')
+      .mockImplementation((start, stop) => (stop!.getTime() - start!.getTime()))
+
+    const update = (controller as unknown as {
+      updateInstanceTimes: (
+        inst: TaskInstance,
+        startStr: string,
+        stopStr: string,
+      ) => Promise<void>
+    }).updateInstanceTimes.bind(controller)
+
+    await expect(update(instance, '10:00', '11:00')).rejects.toBe(logError)
+
+    expect(instance.state).toBe('done')
+    expect(host.saveRunningTasksState).toHaveBeenCalled()
+    expect(onInstanceStopped).toHaveBeenCalledWith(instance)
+    expect(host.renderTaskList).not.toHaveBeenCalled()
   })
 
   test('showStopTimePopup rejects stop time equal to start time', async () => {
@@ -356,7 +484,6 @@ describe('TaskTimeController', () => {
 
     controller.showStopTimePopup(instance, anchor)
 
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
     const options = _showMock.mock.calls[0][0]
     options.onSave('10:00')
@@ -388,7 +515,6 @@ describe('TaskTimeController', () => {
 
     controller.showStopTimePopup(instance, anchor)
 
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
     const options = _showMock.mock.calls[0][0]
     options.onSave('09:00')
@@ -421,7 +547,6 @@ describe('TaskTimeController', () => {
 
     controller.showStopTimePopup(instance, anchor)
 
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
     const options = _showMock.mock.calls[0][0]
     options.onSave('09:00')
@@ -458,7 +583,6 @@ describe('TaskTimeController', () => {
 
       controller.showStopTimePopup(instance, anchor)
 
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
       const options = _showMock.mock.calls[0][0]
       // 12:00 resolves to next-day (Oct 2 12:00), which is future at Oct 2 10:00
@@ -499,7 +623,6 @@ describe('TaskTimeController', () => {
 
       controller.showStopTimePopup(instance, anchor)
 
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
       const options = _showMock.mock.calls[0][0]
       options.onSave('09:00')
@@ -543,7 +666,6 @@ describe('TaskTimeController', () => {
 
       controller.showStopTimePopup(instance, anchor)
 
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
       const options = _showMock.mock.calls[0][0]
       options.onSave('01:00')
@@ -580,7 +702,6 @@ describe('TaskTimeController', () => {
 
       controller.showStopTimePopup(instance, anchor)
 
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
       const options = _showMock.mock.calls[0][0]
       options.onSave('11:00')
@@ -615,7 +736,6 @@ describe('TaskTimeController', () => {
 
     controller.showStopTimePopup(instance, anchor)
 
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
     const showOptions = _showMock.mock.calls[0][0]
     // validationDate should be Oct 1 (startTime date), not Oct 2 (stopTime date)
@@ -652,7 +772,6 @@ describe('TaskTimeController', () => {
 
       controller.showStopTimePopup(instance, anchor)
 
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
       const options = _showMock.mock.calls[0][0]
       // Edit stop to 22:30 — resolveStopTimeDate should auto-select same-day
@@ -702,7 +821,6 @@ describe('TaskTimeController', () => {
 
       controller.showStopTimePopup(instance, anchor)
 
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
       const options = _showMock.mock.calls[0][0]
       // Edit stop to 22:30 — both Oct 1 22:30 and Oct 2 22:30 are past
@@ -748,7 +866,6 @@ describe('TaskTimeController', () => {
 
       controller.showStopTimePopup(instance, anchor)
 
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
       const options = _showMock.mock.calls[0][0]
       options.onSave('22:30')
@@ -817,7 +934,6 @@ describe('TaskTimeController', () => {
 
       controller.showStopTimePopup(instance, anchor)
 
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
       const options = _showMock.mock.calls[0][0]
       options.onSave('11:00')

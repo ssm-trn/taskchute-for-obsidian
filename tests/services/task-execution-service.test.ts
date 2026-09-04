@@ -3,10 +3,13 @@ import TaskExecutionService from '../../src/features/core/services/TaskExecution
 import { HeatmapService } from '../../src/features/log/services/HeatmapService'
 import type { TaskExecutionHost } from '../../src/features/core/services/TaskExecutionService'
 import type { TaskInstance, TaskChutePluginLike } from '../../src/types'
+import { SectionConfigService } from '../../src/services/SectionConfigService'
 
 describe('TaskExecutionService', () => {
   beforeEach(() => {
-    jest.spyOn(HeatmapService.prototype, 'updateDailyStats').mockResolvedValue(undefined)
+    jest
+      .spyOn(HeatmapService.prototype, 'updateDailyStats')
+      .mockResolvedValue(undefined as unknown as Awaited<ReturnType<HeatmapService['updateDailyStats']>>)
   })
 
   afterEach(() => {
@@ -38,6 +41,7 @@ describe('TaskExecutionService', () => {
       plugin,
       getViewDate: () => new Date('2025-01-02T00:00:00.000Z'),
       getCurrentDateString: () => '2025-01-02',
+      getSectionConfig: () => new SectionConfigService(),
       getInstanceDisplayTitle: () => 'Sample',
       renderTaskList: jest.fn(),
       startGlobalTimer: jest.fn(),
@@ -90,8 +94,9 @@ describe('TaskExecutionService', () => {
       slotKey: 'none',
     }
 
-    await service.startInstance(instance)
+    const started = await service.startInstance(instance)
 
+    expect(started).toBe(true)
     expect(instance.state).toBe('running')
     expect(instance.startTime).toBeInstanceOf(Date)
     expect(host.handleCrossDayStart).not.toHaveBeenCalled()
@@ -107,7 +112,7 @@ describe('TaskExecutionService', () => {
     jest.useFakeTimers().setSystemTime(new Date('2025-01-02T12:00:00.000Z'))
 
     const host = createHost({
-      getCurrentInstance: jest.fn().mockReturnValue({} as TaskInstance),
+      getCurrentInstance: jest.fn().mockReturnValue({}),
       hasRunningInstances: jest.fn().mockReturnValue(false),
     })
     const service = new TaskExecutionService(host)
@@ -125,8 +130,9 @@ describe('TaskExecutionService', () => {
       startTime: new Date('2025-01-01T08:00:00.000Z'),
     }
 
-    await service.stopInstance(instance)
+    const stopped = await service.stopInstance(instance)
 
+    expect(stopped).toBe(true)
     expect(instance.state).toBe('done')
     expect(instance.stopTime).toBeInstanceOf(Date)
     expect(instance.actualMinutes).toBe(60)
@@ -193,7 +199,7 @@ describe('TaskExecutionService', () => {
     expect(host.saveRunningTasksState).not.toHaveBeenCalled()
   })
 
-  it('moves cross-day routine tasks without updating frontmatter', async () => {
+  it('sets target_date for cross-day routine tasks', async () => {
     const current = new Date('2025-01-02T09:00:00.000Z')
     jest.useFakeTimers().setSystemTime(current)
 
@@ -205,6 +211,11 @@ describe('TaskExecutionService', () => {
     })
     const mockFile = createMockTFile('TASKS/routine.md')
     ;(host.app.vault.getAbstractFileByPath as jest.Mock).mockReturnValue(mockFile)
+    ;(host.app.fileManager.processFrontMatter as jest.Mock).mockImplementation(
+      async (_file: TFile, cb: (frontmatter: Record<string, unknown>) => Record<string, unknown>) => {
+        cb({})
+      },
+    )
     const service = new TaskExecutionService(host)
     const instance: TaskInstance = {
       task: {
@@ -222,13 +233,135 @@ describe('TaskExecutionService', () => {
     await service.startInstance(instance)
 
     expect(handleCrossDayStart).toHaveBeenCalledTimes(1)
-    expect(host.app.fileManager.processFrontMatter).not.toHaveBeenCalled()
+    expect(host.app.fileManager.processFrontMatter).toHaveBeenCalledTimes(1)
+    expect(host.app.fileManager.processFrontMatter).toHaveBeenCalledWith(
+      mockFile,
+      expect.any(Function),
+    )
     const [payload] = handleCrossDayStart.mock.calls[0]
     expect(payload.instance).toBe(instance)
     expect(payload.todayKey).toBe('2025-01-02')
     expect(instance.state).toBe('running')
     expect(instance.date).toBe('2025-01-02')
     expect(host.saveRunningTasksState).not.toHaveBeenCalled()
+  })
+
+  it('cross-day routine start sets target_date to todayKey in frontmatter', async () => {
+    const current = new Date('2025-02-22T01:22:00.000Z')
+    jest.useFakeTimers().setSystemTime(current)
+
+    const capturedFrontmatter: Record<string, unknown> = {}
+    const handleCrossDayStart = jest.fn().mockResolvedValue(undefined)
+    const host = createHost({
+      getViewDate: () => new Date('2025-02-21T00:00:00.000Z'),
+      handleCrossDayStart,
+      renderTaskList: jest.fn(),
+    })
+    const mockFile = createMockTFile('TASKS/english.md')
+    ;(host.app.vault.getAbstractFileByPath as jest.Mock).mockReturnValue(mockFile)
+    ;(host.app.fileManager.processFrontMatter as jest.Mock).mockImplementation(
+      async (_file: TFile, cb: (frontmatter: Record<string, unknown>) => Record<string, unknown>) => {
+        cb(capturedFrontmatter)
+      },
+    )
+    const service = new TaskExecutionService(host)
+    const instance: TaskInstance = {
+      task: {
+        file: null,
+        frontmatter: {},
+        path: 'TASKS/english.md',
+        name: 'English Conversation',
+        isRoutine: true,
+      },
+      instanceId: 'inst-eng',
+      state: 'idle',
+      slotKey: 'none',
+    }
+
+    await service.startInstance(instance)
+
+    expect(capturedFrontmatter.target_date).toBe('2025-02-22')
+    expect(instance.date).toBe('2025-02-22')
+  })
+
+  it('does not set target_date for cross-day duplicated routine tasks', async () => {
+    const current = new Date('2025-01-02T09:00:00.000Z')
+    jest.useFakeTimers().setSystemTime(current)
+
+    const handleCrossDayStart = jest.fn().mockResolvedValue(undefined)
+    const host = createHost({
+      getViewDate: () => new Date('2025-01-01T00:00:00.000Z'),
+      handleCrossDayStart,
+      renderTaskList: jest.fn(),
+    }) as TaskExecutionHost & {
+      isDuplicateInstance?: (inst: TaskInstance) => boolean
+    }
+    host.isDuplicateInstance = jest.fn().mockReturnValue(true)
+
+    const mockFile = createMockTFile('TASKS/routine.md')
+    ;(host.app.vault.getAbstractFileByPath as jest.Mock).mockReturnValue(mockFile)
+    ;(host.app.fileManager.processFrontMatter as jest.Mock).mockImplementation(
+      async (_file: TFile, cb: (frontmatter: Record<string, unknown>) => Record<string, unknown>) => {
+        cb({})
+      },
+    )
+    const service = new TaskExecutionService(host)
+    const instance: TaskInstance = {
+      task: {
+        file: null,
+        frontmatter: {},
+        path: 'TASKS/routine.md',
+        name: 'Routine Task',
+        isRoutine: true,
+      },
+      instanceId: 'inst-dup-routine',
+      state: 'idle',
+      slotKey: 'none',
+    }
+
+    await service.startInstance(instance)
+
+    expect(host.isDuplicateInstance).toHaveBeenCalledWith(instance)
+    expect(host.app.fileManager.processFrontMatter).not.toHaveBeenCalled()
+    expect(handleCrossDayStart).toHaveBeenCalledTimes(1)
+    expect(instance.state).toBe('running')
+    expect(instance.date).toBe('2025-01-02')
+  })
+
+  it('cross-day routine start completes even if processFrontMatter fails', async () => {
+    const current = new Date('2025-01-02T09:00:00.000Z')
+    jest.useFakeTimers().setSystemTime(current)
+
+    const handleCrossDayStart = jest.fn().mockResolvedValue(undefined)
+    const host = createHost({
+      getViewDate: () => new Date('2025-01-01T00:00:00.000Z'),
+      handleCrossDayStart,
+      renderTaskList: jest.fn(),
+    })
+    const mockFile = createMockTFile('TASKS/routine.md')
+    ;(host.app.vault.getAbstractFileByPath as jest.Mock).mockReturnValue(mockFile)
+    ;(host.app.fileManager.processFrontMatter as jest.Mock).mockRejectedValue(
+      new Error('file locked'),
+    )
+    const service = new TaskExecutionService(host)
+    const instance: TaskInstance = {
+      task: {
+        file: null,
+        frontmatter: {},
+        path: 'TASKS/routine.md',
+        name: 'Routine Task',
+        isRoutine: true,
+      },
+      instanceId: 'inst-1',
+      state: 'idle',
+      slotKey: 'none',
+    }
+
+    await service.startInstance(instance)
+
+    expect(handleCrossDayStart).toHaveBeenCalledTimes(1)
+    expect(instance.state).toBe('running')
+    expect(instance.date).toBe('2025-01-02')
   })
 
   it('does not resave running tasks after handleCrossDayStart for routine cross-day start', async () => {
@@ -337,6 +470,111 @@ describe('TaskExecutionService', () => {
       .spyOn(HeatmapService.prototype, 'updateDailyStats')
       .mockRejectedValueOnce(new Error('network'))
 
-    await expect(service.stopInstance(instance)).resolves.toBeUndefined()
+    await expect(service.stopInstance(instance)).resolves.toBe(true)
+  })
+
+  describe('start/stop success flags (AI coupling contract)', () => {
+    const makeIdleInstance = (path = 'TASKS/sample.md'): TaskInstance => ({
+      task: {
+        file: null,
+        frontmatter: {},
+        path,
+        name: 'Sample',
+      },
+      instanceId: 'inst-flag',
+      state: 'idle',
+      slotKey: 'none',
+    })
+
+    it('startInstance refuses a future view date: returns false and leaves the instance idle', async () => {
+      jest.useFakeTimers().setSystemTime(new Date('2025-01-02T09:00:00.000Z'))
+      const host = createHost({
+        getViewDate: () => new Date('2025-01-05T00:00:00.000Z'),
+      })
+      const service = new TaskExecutionService(host)
+      const instance = makeIdleInstance()
+
+      const started = await service.startInstance(instance)
+
+      expect(started).toBe(false)
+      expect(instance.state).toBe('idle')
+      expect(host.setCurrentInstance).not.toHaveBeenCalled()
+      expect(host.startGlobalTimer).not.toHaveBeenCalled()
+    })
+
+    it('startInstance returns false when the start flow throws midway', async () => {
+      jest.useFakeTimers().setSystemTime(new Date('2025-01-02T09:00:00.000Z'))
+      const host = createHost({
+        saveRunningTasksState: jest.fn().mockRejectedValue(new Error('disk full')),
+      })
+      const service = new TaskExecutionService(host)
+      const instance = makeIdleInstance()
+
+      const started = await service.startInstance(instance)
+
+      expect(started).toBe(false)
+    })
+
+    it('startInstance rolls the optimistic mutations back when the flow throws midway', async () => {
+      jest.useFakeTimers().setSystemTime(new Date('2025-01-02T09:00:00.000Z'))
+      const previousCurrent = makeIdleInstance('TASKS/previous.md')
+      let currentInstance: TaskInstance | null = previousCurrent
+      const host = createHost({
+        saveRunningTasksState: jest.fn().mockRejectedValue(new Error('disk full')),
+        getCurrentInstance: jest.fn(() => currentInstance),
+        setCurrentInstance: jest.fn((next) => {
+          currentInstance = next
+        }),
+        getSectionConfig: () =>
+          ({ getCurrentTimeSlot: () => '8:00-12:00' }) as unknown as ReturnType<
+            TaskExecutionHost['getSectionConfig']
+          >,
+      })
+      const service = new TaskExecutionService(host)
+      const instance = makeIdleInstance()
+      instance.slotKey = '12:00-16:00'
+
+      const started = await service.startInstance(instance)
+
+      expect(started).toBe(false)
+      // The instance must not be left visibly running with a ticking timer.
+      expect(instance.state).toBe('idle')
+      expect(instance.startTime).toBeUndefined()
+      expect(instance.slotKey).toBe('12:00-16:00')
+      expect(instance.originalSlotKey).toBeUndefined()
+      expect(currentInstance).toBe(previousCurrent)
+      expect(host.setCurrentInstance).toHaveBeenLastCalledWith(previousCurrent)
+      // The rollback re-renders so the row reflects the restored state.
+      expect(host.renderTaskList).toHaveBeenCalled()
+    })
+
+    it('stopInstance no-ops on a non-running instance and returns false', async () => {
+      const host = createHost()
+      const service = new TaskExecutionService(host)
+      const instance = makeIdleInstance()
+
+      const stopped = await service.stopInstance(instance)
+
+      expect(stopped).toBe(false)
+      expect(instance.state).toBe('idle')
+      expect(host.executionLogService.saveTaskLog).not.toHaveBeenCalled()
+    })
+
+    it('stopInstance returns true when the transition to done happened even if a later step fails', async () => {
+      const host = createHost({
+        saveTaskOrders: jest.fn().mockRejectedValue(new Error('save broke')),
+      })
+      const service = new TaskExecutionService(host)
+      const instance: TaskInstance = {
+        ...makeIdleInstance(),
+        state: 'running',
+        startTime: new Date('2025-01-01T08:00:00.000Z'),
+      }
+
+      const stopped = await service.stopInstance(instance)
+
+      expect(stopped).toBe(true)
+      expect(instance.state).toBe('done')
+    })
   })
 })

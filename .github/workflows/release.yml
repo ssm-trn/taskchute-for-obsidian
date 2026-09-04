@@ -12,51 +12,148 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
+# Obsidian reads the version from manifest.json at the default branch HEAD, so the job
+# must never proceed past a bump that did not land on main. Every step fails loudly.
 jobs:
   auto-release:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
+      - name: Verify branch is the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]; then
+            echo "::error::release must run on the default branch ($DEFAULT_BRANCH), got $GITHUB_REF_NAME"
+            exit 1
+          fi
+
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Install deps
         run: npm ci || npm install
+
+      # Run the quality gates as their own steps instead of relying on the pre-commit hook.
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # Neither suite has an escape hatch: a release never ships untested.
+      - name: Test (unit)
+        run: npm run test:unit
+
+      - name: Test (integration)
+        env:
+          TASKCHUTE_TEST_REQUIRE_BINARIES: "1"
+        run: npm run test:integration
+
+      # The Obsidian plugin review gate. Obsidian auto-reviews every published
+      # version and blocks the ones that fail, so run the part of that review we
+      # can run ourselves before anything irreversible happens. Everything below
+      # this point pushes a bump commit and a tag to the default branch; a
+      # failure here leaves the branch untouched.
+      #
+      # Three layers: eslint-plugin-obsidianmd applied verbatim (Obsidian's own
+      # published config), a reconstruction of the dashboard's CSS findings, and
+      # the capability disclosures read out of the built bundle. The last one is
+      # why the build runs here rather than only after the tag -- the disclosure
+      # describes what ships, so it is read from what ships. The later "Build
+      # plugin" step stays: it builds the tagged commit, which is what the
+      # release assets are cut from.
+      #
+      # Errors fail the release, warnings are reported only -- that is how
+      # Obsidian itself judges a submission. The dashboard additionally runs
+      # malware and dependency scans that have no public API, and the CSS and
+      # capability layers are our reconstructions of an implementation Obsidian
+      # does not publish, so a pass here is not a guarantee that publication is
+      # allowed; a failure is a guarantee that it is not.
+      - name: Build plugin for review
+        run: npm run build
+
+      - name: Obsidian plugin review
+        run: npm run review:obsidian
+
+      - name: Upload plugin review report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: obsidian-review-${{ github.run_id }}
+          path: obsidian-review.json
+          if-no-files-found: warn
 
       - name: Configure git user
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name  "github-actions[bot]"
 
-      # package.json をバンプし、manifest.json を Node で同期
+      # Bump package.json, then sync manifest.json and versions.json with Node
       - name: Bump version & sync manifest.json
         id: bump
+        env:
+          HUSKY: 0
         run: |
-          npm version "${{ github.event.inputs.version_type }}" --no-git-tag-version
+          set -euo pipefail
+          npm version "${{ inputs.version_type }}" --no-git-tag-version
           NEW_VERSION=$(node -p "require('./package.json').version")
-          echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
+          echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
 
-          node -e "const fs=require('fs');let m=JSON.parse(fs.readFileSync('manifest.json','utf8'));const v=require('./package.json').version;m.version=v;fs.writeFileSync('manifest.json',JSON.stringify(m,null,2)+'\n');"
+          if git rev-parse -q --verify "refs/tags/${NEW_VERSION}" >/dev/null ||
+             git ls-remote --exit-code --tags origin "refs/tags/${NEW_VERSION}" >/dev/null 2>&1; then
+            echo "::error::tag ${NEW_VERSION} already exists"
+            exit 1
+          fi
 
-          git add package.json manifest.json || true
-          [ -f versions.json ] && git add versions.json || true
-          [ -f README.md ] && git add README.md || true
-          git commit -m "chore: release ${NEW_VERSION}" || echo "No changes"
+          node -e '
+            const fs = require("fs")
+            const version = require("./package.json").version
+            const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"))
+            manifest.version = version
+            fs.writeFileSync("manifest.json", JSON.stringify(manifest, null, 2) + "\n")
+            const versions = JSON.parse(fs.readFileSync("versions.json", "utf8"))
+            versions[version] = manifest.minAppVersion
+            fs.writeFileSync("versions.json", JSON.stringify(versions, null, 2) + "\n")
+          '
+
+          git add package.json package-lock.json manifest.json versions.json
+          if git diff --cached --quiet; then
+            echo "::error::version bump produced no staged changes"
+            exit 1
+          fi
+          git commit -m "chore: release ${NEW_VERSION}"
 
       - name: Push changes
-        run: git push origin HEAD
+        run: git push origin "HEAD:${GITHUB_REF_NAME}"
 
-      # v なしタグ（例: 1.0.1）。v を付けたい場合は "v${{ steps.bump.outputs.new_version }}" に変更
+      # The backstop for the 2.1.0/2.0.2 incident: an uncommitted bump reaching tag and release.
+      - name: Verify pushed manifest
+        run: |
+          set -euo pipefail
+          git fetch origin "$GITHUB_REF_NAME"
+          PUSHED=$(git show "origin/${GITHUB_REF_NAME}:manifest.json" | node -pe 'JSON.parse(require("fs").readFileSync(0, "utf8")).version')
+          EXPECTED="${{ steps.bump.outputs.new_version }}"
+          if [ "$PUSHED" != "$EXPECTED" ]; then
+            echo "::error::origin/${GITHUB_REF_NAME} manifest.json is $PUSHED, expected $EXPECTED"
+            exit 1
+          fi
+
+      # Tags carry no v prefix (e.g. 1.0.1). For a v prefix use "v${{ steps.bump.outputs.new_version }}"
       - name: Create & push tag
         run: |
+          set -euo pipefail
           TAG="${{ steps.bump.outputs.new_version }}"
           git tag "$TAG"
           git push origin "$TAG"
@@ -69,47 +166,57 @@ jobs:
       - name: Prepare release assets
         id: prep
         run: |
-          set -e
+          set -euo pipefail
           TAG="${{ steps.bump.outputs.new_version }}"
           PKG_DIR="release-${TAG}"
           mkdir -p "$PKG_DIR"
 
-          # main.js の検出（優先順）
+          # Locate main.js, in order of preference
           if   [ -f packages/obsidian-plugin/main.js ]; then SRC_MAIN=packages/obsidian-plugin/main.js
           elif [ -f dist/main.js ]; then SRC_MAIN=dist/main.js
           elif [ -f main.js ]; then SRC_MAIN=main.js
           else
-            echo "ERROR: main.js が見つかりません。"; exit 1
+            echo "::error::main.js not found"; exit 1
           fi
           cp "$SRC_MAIN" "$PKG_DIR/main.js"
 
-          # manifest.json（root）
+          # manifest.json (repository root)
           if [ ! -f manifest.json ]; then
-            echo "ERROR: manifest.json が見つかりません。"; exit 1
+            echo "::error::manifest.json not found"; exit 1
           fi
           cp manifest.json "$PKG_DIR/manifest.json"
 
-          # styles.css（必須）
+          # styles.css (required)
           if   [ -f packages/obsidian-plugin/styles.css ]; then SRC_CSS=packages/obsidian-plugin/styles.css
           elif [ -f styles.css ]; then SRC_CSS=styles.css
           else
-            echo "ERROR: styles.css が見つかりません。"; exit 1
+            echo "::error::styles.css not found"; exit 1
           fi
           cp "$SRC_CSS" "$PKG_DIR/styles.css"
 
-          (cd "$PKG_DIR" && zip -r "../${PKG_DIR}.zip" .)
+          # Last check: the manifest we attach must match the tag
+          ASSET_VERSION=$(node -pe 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version' "$PKG_DIR/manifest.json")
+          if [ "$ASSET_VERSION" != "$TAG" ]; then
+            echo "::error::release asset manifest.json is $ASSET_VERSION, expected $TAG"; exit 1
+          fi
 
-          echo "zip=${PKG_DIR}.zip" >> $GITHUB_OUTPUT
-          echo "dir=${PKG_DIR}" >> $GITHUB_OUTPUT
+          echo "dir=${PKG_DIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate artifact attestations
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            ${{ steps.prep.outputs.dir }}/main.js
+            ${{ steps.prep.outputs.dir }}/manifest.json
+            ${{ steps.prep.outputs.dir }}/styles.css
 
       - name: Create GitHub Release (published)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.bump.outputs.new_version }}
           name: ${{ steps.bump.outputs.new_version }}
           generate_release_notes: true
           files: |
-            ${{ steps.prep.outputs.zip }}
             ${{ steps.prep.outputs.dir }}/main.js
             ${{ steps.prep.outputs.dir }}/manifest.json
             ${{ steps.prep.outputs.dir }}/styles.css

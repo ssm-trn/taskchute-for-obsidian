@@ -1,13 +1,16 @@
-import { TFile } from 'obsidian';
+import { TFile } from 'obsidian'
+;
 import type { TaskChutePluginLike } from '../types';
 import { DayState, MonthlyDayStateFile, HiddenRoutine } from '../types';
 import { renamePathsInMonthlyState } from './dayState/pathRename';
 import { SectionConfigService } from './SectionConfigService';
+import { listFilesInFolder } from '../utils/vaultFiles';
 import {
   mergeDeletedInstances,
   mergeDuplicatedInstances,
   mergeHiddenRoutines,
   mergeOrders,
+  mergeRecipeProgress,
   mergeSlotOverrides,
   isDeleted as isDeletedEntry,
   isLegacyDeletionEntry,
@@ -121,20 +124,10 @@ export class DayStatePersistenceService {
 
   private collectStateFiles(): TFile[] {
     const base = this.plugin.pathManager.getLogDataPath();
-    const vault = this.plugin.app.vault as { getFiles?: () => TFile[] };
     const suffix = '-state.json';
-    const files: TFile[] = [];
-
-    if (typeof vault.getFiles === 'function') {
-      const candidates = vault.getFiles();
-      candidates.forEach((candidate) => {
-        if (candidate instanceof TFile && candidate.path.startsWith(`${base}/`) && candidate.path.endsWith(suffix)) {
-          files.push(candidate);
-        }
-      });
-      if (files.length > 0) {
-        return files;
-      }
+    const files = listFilesInFolder(this.plugin.app, base, { suffix });
+    if (files.length > 0) {
+      return files;
     }
 
     const seen = new Set<string>();
@@ -286,6 +279,73 @@ export class DayStatePersistenceService {
         )
       }
     }
+    const recipeProgress = record.recipeProgress;
+    if (recipeProgress && typeof recipeProgress === 'object') {
+      const entries = Object.entries(recipeProgress as Record<string, unknown>).filter(
+        ([key, val]) => {
+          if (typeof key !== 'string') return false;
+          if (!val || typeof val !== 'object') return false;
+          const progress = val as { recipePath?: unknown; checkedStepIds?: unknown; updatedAt?: unknown };
+          return (
+            typeof progress.recipePath === 'string' &&
+            Array.isArray(progress.checkedStepIds) &&
+            typeof progress.updatedAt === 'number'
+          );
+        },
+      );
+      if (entries.length > 0) {
+        day.recipeProgress = Object.fromEntries(
+          entries.map(([key, val]) => {
+            const progress = val as NonNullable<DayState['recipeProgress']>[string];
+            return [
+              key,
+              {
+                recipePath: progress.recipePath,
+                checkedStepIds: Array.isArray(progress.checkedStepIds)
+                  ? progress.checkedStepIds.filter((item): item is string => typeof item === 'string')
+                  : [],
+                stepsUpdatedAt: typeof progress.stepsUpdatedAt === 'number'
+                  && Number.isFinite(progress.stepsUpdatedAt)
+                  ? progress.stepsUpdatedAt
+                  : undefined,
+                stepOrder: Array.isArray(progress.stepOrder)
+                  ? progress.stepOrder.filter((item): item is string => typeof item === 'string')
+                  : undefined,
+                completedAtByStepId:
+                  progress.completedAtByStepId && typeof progress.completedAtByStepId === 'object'
+                    ? Object.fromEntries(
+                        Object.entries(progress.completedAtByStepId).filter(
+                          ([stepId, completedAt]) => typeof stepId === 'string' && typeof completedAt === 'string',
+                        ),
+                      )
+                    : undefined,
+                checkedQualityCheckIds: Array.isArray(progress.checkedQualityCheckIds)
+                  ? progress.checkedQualityCheckIds.filter((item): item is string => typeof item === 'string')
+                  : undefined,
+                qualityChecksUpdatedAt: typeof progress.qualityChecksUpdatedAt === 'number'
+                  && Number.isFinite(progress.qualityChecksUpdatedAt)
+                  ? progress.qualityChecksUpdatedAt
+                  : undefined,
+                qualityCheckOrder: Array.isArray(progress.qualityCheckOrder)
+                  ? progress.qualityCheckOrder.filter((item): item is string => typeof item === 'string')
+                  : undefined,
+                completedAtByQualityCheckId:
+                  progress.completedAtByQualityCheckId && typeof progress.completedAtByQualityCheckId === 'object'
+                    ? Object.fromEntries(
+                        Object.entries(progress.completedAtByQualityCheckId).filter(
+                          ([qualityCheckId, completedAt]) => (
+                            typeof qualityCheckId === 'string' && typeof completedAt === 'string'
+                          ),
+                        ),
+                      )
+                    : undefined,
+                updatedAt: progress.updatedAt,
+              },
+            ];
+          }),
+        );
+      }
+    }
 
     return day;
   }
@@ -334,7 +394,10 @@ export class DayStatePersistenceService {
         await this.plugin.app.vault.create(path, payload);
       }
     } catch (error) {
-      this.recentLocalWriteHashes.delete(path);
+      const persistedDespiteError = await this.didPersistPayload(path, payload);
+      if (!persistedDespiteError) {
+        this.removeRecordedLocalWrite(path, payload);
+      }
       throw error;
     }
     this.cache.set(monthKey, month);
@@ -348,6 +411,9 @@ export class DayStatePersistenceService {
       slotOverrides: state.slotOverrides ?? {},
       orders: state.orders ?? {},
     };
+    if (state.recipeProgress && Object.keys(state.recipeProgress).length > 0) {
+      comparable.recipeProgress = state.recipeProgress;
+    }
     if (state.slotOverridesMeta && Object.keys(state.slotOverridesMeta).length > 0) {
       comparable.slotOverridesMeta = state.slotOverridesMeta;
     }
@@ -497,6 +563,7 @@ export class DayStatePersistenceService {
 
     const files = this.collectStateFiles();
     for (const file of files) {
+      let recordedPayload: string | null = null;
       try {
         const raw = await this.plugin.app.vault.read(file);
         const parsed: unknown = raw ? JSON.parse(raw) : {};
@@ -506,12 +573,21 @@ export class DayStatePersistenceService {
           continue;
         }
         this.ensureMetadata(monthly);
-        await this.plugin.app.vault.modify(file, JSON.stringify(monthly, null, 2));
+        const payload = JSON.stringify(monthly, null, 2);
+        recordedPayload = payload;
+        this.recordLocalWrite(file.path, payload);
+        await this.plugin.app.vault.modify(file, payload);
         const monthKey = this.extractMonthKeyFromPath(file.path);
         if (monthKey) {
           this.cache.set(monthKey, monthly);
         }
       } catch (error) {
+        if (recordedPayload !== null) {
+          const persistedDespiteError = await this.didPersistPayload(file.path, recordedPayload);
+          if (!persistedDespiteError) {
+            this.removeRecordedLocalWrite(file.path, recordedPayload);
+          }
+        }
         console.warn('[DayStatePersistenceService] Failed to rename task path', file.path, error);
       }
     }
@@ -652,6 +728,10 @@ export class DayStatePersistenceService {
         remoteDay.duplicatedInstances ?? [],
         { deletedInstanceIds, deletedPaths, deletedTaskIds },
       );
+      const recipeProgressResult = mergeRecipeProgress(
+        localDay.recipeProgress ?? {},
+        remoteDay.recipeProgress ?? {},
+      );
 
       const mergedDay: DayState = {
         hiddenRoutines: hiddenResult.merged,
@@ -662,6 +742,9 @@ export class DayStatePersistenceService {
         orders: ordersResult.merged,
         ordersMeta: Object.keys(ordersResult.meta).length > 0 ? ordersResult.meta : undefined,
       };
+      if (Object.keys(recipeProgressResult.merged).length > 0) {
+        mergedDay.recipeProgress = recipeProgressResult.merged;
+      }
 
       const mergedDiffersFromLocal = !this.areDayStatesEqual(mergedDay, localDay);
 
@@ -671,6 +754,7 @@ export class DayStatePersistenceService {
         hiddenResult.hasConflicts ||
         slotResult.hasConflicts ||
         ordersResult.hasConflicts ||
+        recipeProgressResult.hasConflicts ||
         mergedDiffersFromLocal
       ) {
         hasChanges = true;
@@ -800,8 +884,12 @@ export class DayStatePersistenceService {
         diskDay.duplicatedInstances ?? [],
         { deletedInstanceIds, deletedPaths, deletedTaskIds },
       );
+      const recipeProgressResult = mergeRecipeProgress(
+        localDay.recipeProgress ?? {},
+        diskDay.recipeProgress ?? {},
+      );
 
-      mergedMonthly.days[dateKey] = {
+      const mergedDay: DayState = {
         hiddenRoutines: hiddenResult.merged,
         deletedInstances: deletedResult.merged,
         duplicatedInstances: duplicatedResult.merged,
@@ -810,6 +898,10 @@ export class DayStatePersistenceService {
         orders: ordersResult.merged,
         ordersMeta: Object.keys(ordersResult.meta).length > 0 ? ordersResult.meta : undefined,
       };
+      if (Object.keys(recipeProgressResult.merged).length > 0) {
+        mergedDay.recipeProgress = recipeProgressResult.merged;
+      }
+      mergedMonthly.days[dateKey] = mergedDay;
     }
 
     mergedMonthly.metadata.lastUpdated = new Date().toISOString();
@@ -905,6 +997,41 @@ export class DayStatePersistenceService {
       });
     }
     this.pruneLocalWrites(now);
+  }
+
+  private removeRecordedLocalWrite(path: string, content: string): void {
+    const recorded = this.recentLocalWriteHashes.get(path);
+    if (!recorded) {
+      return;
+    }
+    const hash = computeContentHash(content);
+    if (!recorded.hashes.delete(hash)) {
+      return;
+    }
+    if (recorded.hashes.size === 0) {
+      this.recentLocalWriteHashes.delete(path);
+      return;
+    }
+    let latestTimestamp = 0;
+    for (const timestamp of recorded.hashes.values()) {
+      if (timestamp > latestTimestamp) {
+        latestTimestamp = timestamp;
+      }
+    }
+    recorded.timestamp = latestTimestamp;
+  }
+
+  private async didPersistPayload(path: string, payload: string): Promise<boolean> {
+    const file = this.plugin.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) {
+      return false;
+    }
+    try {
+      const actual = await this.plugin.app.vault.read(file);
+      return computeContentHash(actual) === computeContentHash(payload);
+    } catch {
+      return false;
+    }
   }
 
   private pruneLocalWrites(now: number): void {

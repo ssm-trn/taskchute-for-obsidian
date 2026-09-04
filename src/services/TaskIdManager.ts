@@ -1,5 +1,6 @@
 import { TFile } from 'obsidian'
 import type { TaskChutePluginLike } from '../types'
+import { listFilesInFolder } from '../utils/vaultFiles'
 
 export const TASK_ID_FRONTMATTER_KEY = 'taskId'
 const LEGACY_TASK_ID_KEYS = ['taskchuteId'] as const
@@ -36,7 +37,7 @@ export function extractTaskIdFromFrontmatter(frontmatter?: Record<string, unknow
 
 export function generateTaskId(): string {
   try {
-    const cryptoApi = globalThis.crypto as Crypto | undefined
+    const cryptoApi = activeWindow.crypto as Crypto | undefined
     if (cryptoApi && typeof cryptoApi.randomUUID === 'function') {
       return `tc-task-${cryptoApi.randomUUID()}`
     }
@@ -55,10 +56,8 @@ export class TaskIdManager {
     try {
       const folderPath = this.plugin.pathManager.getTaskFolderPath?.()
       if (!folderPath) return
-      const prefix = folderPath.endsWith('/') ? folderPath : `${folderPath}/`
-      const files = this.plugin.app.vault.getMarkdownFiles?.() ?? []
+      const files = listFilesInFolder(this.plugin.app, folderPath, { markdownOnly: true })
       for (const file of files) {
-        if (!file.path.startsWith(prefix)) continue
         try {
           await this.ensureTaskIdForFile(file)
         } catch (error) {
@@ -72,7 +71,7 @@ export class TaskIdManager {
 
   async ensureTaskIdForFile(file: TFile): Promise<string | null> {
     const cached = this.plugin.app.metadataCache.getFileCache(file)
-    const existing = extractTaskIdFromFrontmatter(cached?.frontmatter as Record<string, unknown> | undefined)
+    const existing = extractTaskIdFromFrontmatter(cached?.frontmatter)
     if (existing) {
       if (cached?.frontmatter && cached.frontmatter[TASK_ID_FRONTMATTER_KEY] !== existing) {
         await this.plugin.app.fileManager.processFrontMatter(file, (frontmatter) => {

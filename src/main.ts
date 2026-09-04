@@ -1,4 +1,4 @@
-import { Notice, Plugin } from "obsidian"
+import { Notice, Plugin } from 'obsidian'
 
 import type { TaskChuteSettings } from "./types"
 import type { PathService } from "./services/PathService"
@@ -7,6 +7,22 @@ import type DayStatePersistenceService from "./services/DayStatePersistenceServi
 import type { LocaleCoordinatorHandle } from "./app/context/PluginContext"
 import type { TaskChuteViewController } from "./app/taskchute/TaskChuteViewController"
 import type { ReminderSystemManager } from "./features/reminder/services/ReminderSystemManager"
+import type { AiTaskManager } from "./features/ai-task/services/AiTaskManager"
+import type { LicenseManager } from "./features/license/services/LicenseManager"
+import { LICENSE_REFRESH_INTERVAL_MS } from "./features/license/config"
+import { checkSeatRegistration } from "./features/license/ui/notifySeatReleased"
+import { syncAiTaskManagerToLicense } from "./features/ai-task/licenseGate"
+import { notifyAiTaskSettingsChanged } from "./features/ai-task/notifyAiTaskSettingsChanged"
+import {
+  getSharedAiTaskManagersPendingDisposal,
+  registerAiTaskAppShutdownCleanup,
+} from "./features/ai-task/registerProcessCleanup"
+import { createAiTaskAmbientScheduler } from "./features/ai-task/AiTaskAmbientRuntime"
+import type { AiTaskAmbientScheduler } from "./features/ai-task/services/AiTaskAmbientScheduler"
+import {
+  AI_TASK_RUNTIME_HANDOFF_GRACE_MS,
+  scheduleAiTaskManagerHotReloadHandoff,
+} from "./features/ai-task/services/AiTaskRuntimeLease"
 import { VIEW_TYPE_TASKCHUTE } from "./types"
 import { openSettingsModal } from "./ui/modals/PathSettingsModal"
 import { bootstrapPlugin, prepareSettings } from "./app/bootstrap"
@@ -17,11 +33,28 @@ export default class TaskChutePlusPlugin extends Plugin {
   pathManager!: PathService
   routineAliasService!: RoutineAliasService
   dayStateService!: DayStatePersistenceService
-  globalTimerInterval?: ReturnType<typeof setInterval> | null
+  globalTimerInterval?: ReturnType<Window['setInterval']> | null
   private viewController!: TaskChuteViewController
   private localeCoordinator?: LocaleCoordinatorHandle
   /** Reminder manager for notification scheduling (exposed for TaskChuteView) */
   reminderManager?: ReminderSystemManager
+  /** AI task run manager (present only when enabled on desktop and licensed) */
+  aiTaskManager?: AiTaskManager
+  /** Entitlement state. Always created; gates the AI task feature. */
+  licenseManager?: LicenseManager
+  /**
+   * Lifecycle fence for AI settings callbacks that can outlive saveSettings().
+   * The generation also rejects callbacks if this same instance is reloaded.
+   */
+  aiTaskLifecycleActive = false
+  aiTaskLifecycleGeneration = 0
+  /** Lease generation captured by this exact plugin instance. */
+  aiTaskRuntimeLeaseGeneration?: number
+  /** Plugin-owned Ambient routine clock (one instance, independent of views). */
+  private aiTaskAmbientScheduler?: AiTaskAmbientScheduler
+  /** Disabled managers whose SIGTERM -> SIGKILL disposal is still pending */
+  readonly aiTaskManagersPendingDisposal =
+    getSharedAiTaskManagersPendingDisposal(this.app)
 
   // Simple logger/notification wrapper
   _log(level: keyof Console | undefined, ...args: unknown[]): void {
@@ -47,18 +80,81 @@ export default class TaskChutePlusPlugin extends Plugin {
   }
 
   async onload(): Promise<void> {
+    this.aiTaskLifecycleGeneration += 1
+    this.aiTaskLifecycleActive = true
+
     this.settings = await prepareSettings(this)
 
     const context: PluginContext = await bootstrapPlugin(this)
     this.viewController = context.viewController
     this.localeCoordinator = context.localeCoordinator
     this.reminderManager = context.reminderManager
+    registerAiTaskAppShutdownCleanup(this)
+    const ambientScheduler = createAiTaskAmbientScheduler(
+      this,
+      this.viewController,
+    )
+    this.aiTaskAmbientScheduler = ambientScheduler
+    // Leaf creation is reliable only after Obsidian has restored the layout.
+    // If the plugin unloads first, dispose() makes the callback a no-op.
+    this.app.workspace.onLayoutReady(() => {
+      if (this.aiTaskAmbientScheduler !== ambientScheduler) return
+      void ambientScheduler.start().catch((error) => {
+        this._log('warn', '[AiTaskAmbientScheduler] Startup failed', error)
+      })
+    })
+
+    this.startLicenseRefresh()
+  }
+
+  /**
+   * Keep the auth token fresh in the background.
+   *
+   * Deliberately not awaited during onload: entitlement was already decided
+   * offline from the stored token, so a slow or unreachable server must not
+   * delay startup, and a failed refresh leaves the current state untouched.
+   */
+  private startLicenseRefresh(): void {
+    const manager = this.licenseManager
+    if (!manager) return
+
+    this.register(
+      manager.onChange(() => {
+        void syncAiTaskManagerToLicense(this)
+          .catch((error) => {
+            this._log('warn', '[License] Failed to apply license change', error)
+          })
+          // Even a failed sync leaves the views describing an entitlement that
+          // may be gone, so re-render either way; the view reads the current
+          // state rather than trusting what it drew last.
+          .finally(() => {
+            notifyAiTaskSettingsChanged(this.app)
+          })
+      }),
+    )
+
+    // One call: the seat check and the token refresh have to happen in that
+    // order, and syncFromServer is what guarantees it. Renewing first would
+    // re-register this device id and hand back a seat released elsewhere before
+    // anything had the chance to notice it was gone.
+    const refresh = () => {
+      void checkSeatRegistration(this).catch((error) => {
+        this._log('warn', '[License] Refresh failed', error)
+      })
+    }
+
+    this.app.workspace.onLayoutReady(refresh)
+    this.registerInterval(window.setInterval(refresh, LICENSE_REFRESH_INTERVAL_MS))
   }
 
   onunload(): void {
+    // Invalidate pending settings callbacks before any runtime handoff begins.
+    this.aiTaskLifecycleActive = false
+    this.aiTaskLifecycleGeneration += 1
+
     // Clear timer intervals
     if (this.globalTimerInterval) {
-      clearInterval(this.globalTimerInterval)
+      window.clearInterval(this.globalTimerInterval)
       this.globalTimerInterval = null
     }
 
@@ -67,11 +163,30 @@ export default class TaskChutePlusPlugin extends Plugin {
     // Dispose reminder system
     this.reminderManager?.dispose()
 
+    // Stop Ambient checks and resume/focus listeners.
+    this.aiTaskAmbientScheduler?.dispose()
+    this.aiTaskAmbientScheduler = undefined
+
+    // Keep live PTY handles for a short renderer-local plugin hot-reload
+    // handoff. A real renderer reload detaches from the external PTY broker;
+    // workspace quit and settings OFF still await full broker shutdown.
+    if (this.aiTaskManager) {
+      scheduleAiTaskManagerHotReloadHandoff(
+        this.aiTaskManager,
+        undefined,
+        AI_TASK_RUNTIME_HANDOFF_GRACE_MS,
+        this.aiTaskRuntimeLeaseGeneration,
+      )
+    }
+
     // Clear boundary check timeout
     const view = this.viewController?.getView?.()
     if (view && view.boundaryCheckTimeout) {
-      clearTimeout(view.boundaryCheckTimeout)
+      const timeout = view.boundaryCheckTimeout
+      const timeoutWindow = view.boundaryCheckWindow ?? activeWindow
       view.boundaryCheckTimeout = null
+      view.boundaryCheckWindow = null
+      timeoutWindow.clearTimeout(timeout)
     }
 
     // Clean up views

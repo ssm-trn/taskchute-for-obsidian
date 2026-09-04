@@ -1,6 +1,7 @@
 import { Notice, Platform } from 'obsidian'
 import type { TaskInstance } from '../../types'
 import { ReminderIconRenderer } from '../../features/reminder/ui/ReminderIconRenderer'
+import { RecipeIconRenderer, type RecipeProgressSummary } from '../../features/recipe/ui/RecipeIconRenderer'
 
 export interface TaskRowControllerHost {
   tv: (key: string, fallback: string, vars?: Record<string, string | number>) => string
@@ -10,6 +11,9 @@ export interface TaskRowControllerHost {
   showStartTimePopup: (inst: TaskInstance, anchor: HTMLElement) => void
   showStopTimePopup: (inst: TaskInstance, anchor: HTMLElement) => void
   showReminderSettingsModal: (inst: TaskInstance) => void
+  getRecipeProgressSummary?: (inst: TaskInstance) => Promise<RecipeProgressSummary | null>
+  showRecipeRunPopover?: (inst: TaskInstance, anchor: HTMLElement) => void
+  isRecipeFeatureEnabled?: () => boolean
   calculateCrossDayDuration: (start: Date, stop: Date) => number
   app: {
     workspace: {
@@ -122,7 +126,15 @@ export default class TaskRowController {
     })
   }
 
-  renderTaskName(taskItem: HTMLElement, inst: TaskInstance): void {
+  /**
+   * Renders the task name and returns its container so callers can append
+   * inline companions (reminder/recipe/AI controls) to the name itself rather
+   * than to the row's text column, where they would become siblings of the
+   * clock and get stacked under it on a phone.
+   *
+   * @param parent the row's `.task-item__main` column.
+   */
+  renderTaskName(parent: HTMLElement, inst: TaskInstance): HTMLElement {
     const displayName = (() => {
       const executed = typeof inst.executedTitle === 'string' ? inst.executedTitle.trim() : ''
       if (inst.state === 'done' && executed.length > 0) {
@@ -136,11 +148,11 @@ export default class TaskRowController {
     })()
 
     // Container for task name and reminder icon
-    const taskNameContainer = taskItem.createEl('span', {
+    const taskNameContainer = parent.createSpan( {
       cls: 'task-name-container',
     })
 
-    const taskName = taskNameContainer.createEl('span', {
+    const taskName = taskNameContainer.createSpan( {
       cls: 'task-name task-name--accent',
       text: displayName,
     })
@@ -168,15 +180,37 @@ export default class TaskRowController {
       },
     })
     reminderIconRenderer.render(taskNameContainer, inst)
+
+    if (
+      (this.host.isRecipeFeatureEnabled?.() ?? true) &&
+      this.host.getRecipeProgressSummary &&
+      this.host.showRecipeRunPopover
+    ) {
+      const recipeIconRenderer = new RecipeIconRenderer({
+        tv: this.host.tv,
+        getSummary: (instance) => this.host.getRecipeProgressSummary!(instance),
+        onClick: (instance, anchor) => this.host.showRecipeRunPopover!(instance, anchor),
+      })
+      recipeIconRenderer.render(taskNameContainer, inst)
+    }
+
+    return taskNameContainer
   }
 
-  renderTimeRangeDisplay(taskItem: HTMLElement, inst: TaskInstance): void {
-    const timeRangeEl = taskItem.createEl('span', { cls: 'task-time-range' })
+  /** @param parent the row's `.task-item__main` column. */
+  renderTimeRangeDisplay(parent: HTMLElement, inst: TaskInstance): void {
+    const timeRangeEl = parent.createSpan( { cls: 'task-time-range' })
     const formatTime = (date: Date) => `${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`
 
-    const startSpan = timeRangeEl.createEl('span', { cls: 'task-time-start editable' })
-    const arrowSpan = timeRangeEl.createEl('span', { cls: 'task-time-arrow', text: ' → ' })
-    const stopSpan = timeRangeEl.createEl('span', { cls: 'task-time-stop' })
+    const startSpan = timeRangeEl.createSpan({
+      cls: 'task-time-start editable',
+      attr: { title: this.host.tv('tooltips.startTime', 'Start time') },
+    })
+    const arrowSpan = timeRangeEl.createSpan( { cls: 'task-time-arrow', text: '→' })
+    const stopSpan = timeRangeEl.createSpan({
+      cls: 'task-time-stop',
+      attr: { title: this.host.tv('tooltips.stopTime', 'End time') },
+    })
 
     // Determine if we have actual time values to show
     const hasTimeValues = Boolean(inst.startTime || inst.stopTime)
@@ -221,21 +255,35 @@ export default class TaskRowController {
     }
   }
 
-  renderDurationDisplay(taskItem: HTMLElement, inst: TaskInstance): void {
+  /**
+   * The duration column: elapsed time while running, the measured total once
+   * done, and nothing at all otherwise. An idle row used to render an empty
+   * `.task-duration-placeholder` here to keep the grid's track count fixed;
+   * the row is a flex line now, so an absent element simply takes no width.
+   *
+   * @param parent the row's `.task-item__main` column.
+   */
+  renderDurationDisplay(parent: HTMLElement, inst: TaskInstance): void {
     if (inst.state === 'done' && inst.startTime && inst.stopTime) {
-      const durationEl = taskItem.createEl('span', { cls: 'task-duration' })
+      const durationEl = parent.createSpan( { cls: 'task-duration' })
       const duration = this.host.calculateCrossDayDuration(inst.startTime, inst.stopTime)
       const hours = Math.floor(duration / 3600000)
       const minutes = Math.floor((duration % 3600000) / 60000) % 60
       durationEl.textContent = `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}`
-      if (inst.startTime.getDate() !== inst.stopTime.getDate()) {
-        durationEl.setAttribute('title', this.host.tv('tooltips.crossDayTask', 'Cross-day task'))
-      }
+      const durationLabel = this.host.tv('tooltips.duration', 'Duration')
+      const isCrossDay = inst.startTime.getDate() !== inst.stopTime.getDate()
+      durationEl.setAttribute(
+        'title',
+        isCrossDay
+          ? `${durationLabel} (${this.host.tv('tooltips.crossDayTask', 'Cross-day task')})`
+          : durationLabel,
+      )
     } else if (inst.state === 'running') {
-      const timerEl = taskItem.createEl('span', { cls: 'task-timer-display' })
+      const timerEl = parent.createSpan({
+        cls: 'task-timer-display',
+        attr: { title: this.host.tv('tooltips.elapsedTime', 'Elapsed time') },
+      })
       this.updateTimerDisplay(timerEl, inst)
-    } else {
-      taskItem.createEl('span', { cls: 'task-duration-placeholder' })
     }
   }
 

@@ -14,6 +14,7 @@ import { LogSnapshotWriter } from './LogSnapshotWriter'
 import { RecordsWriter } from './RecordsWriter'
 import { parseCursorSnapshotRevision, parseTaskLogSnapshot } from '../../../utils/executionLogUtils'
 import { MonthSyncCoordinator } from './MonthSyncCoordinator'
+import { t } from '../../../i18n'
 
 export interface BackupEntry {
   path: string
@@ -399,7 +400,7 @@ export class BackupRestoreService {
       ]
       const hasKnownEntryKey = knownEntryKeys.some((key) => key in asRecord)
       if (hasKnownEntryKey) {
-        normalized[dateKey] = [asRecord as TaskLogEntry]
+        normalized[dateKey] = [asRecord]
         continue
       }
 
@@ -476,7 +477,7 @@ export class BackupRestoreService {
 
     // Build executions list with time info
     const executions: TaskExecutionPreview[] = sortedEntries.map((entry) => ({
-      taskName: entry.taskTitle ?? entry.taskName ?? '(不明)',
+      taskName: entry.taskTitle ?? entry.taskName ?? t('logView.restore.unknownTaskName', '(Unknown)'),
       startTime: entry.startTime ?? '-',
       endTime: entry.stopTime ?? '-',
     }))
@@ -501,11 +502,11 @@ export class BackupRestoreService {
     const diffDays = Math.floor(diffMs / (24 * 60 * 60 * 1000))
 
     if (diffMinutes < 60) {
-      return `${diffMinutes}分前`
+      return t('logView.restore.minutesAgo', `${diffMinutes} min ago`, { count: diffMinutes })
     } else if (diffHours < 24) {
-      return `${diffHours}時間前`
+      return t('logView.restore.hoursAgo', `${diffHours} hours ago`, { count: diffHours })
     } else {
-      return `${diffDays}日前`
+      return t('logView.restore.daysAgo', `${diffDays} days ago`, { count: diffDays })
     }
   }
 

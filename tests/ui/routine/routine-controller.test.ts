@@ -3,8 +3,13 @@ import { Notice, TFile } from 'obsidian'
 import RoutineController, {
   RoutineControllerHost,
 } from '../../../src/features/routine/controllers/RoutineController'
-import type { RoutineTaskShape } from '../../../src/types/Routine'
+import type { RoutineTaskShape } from '../../../src/types/routine'
 import type { TaskChutePluginLike } from '../../../src/types'
+import { initializeLocaleManager, setLocaleOverride, t } from '../../../src/i18n'
+
+const setActiveDocument = (doc: Document): void => {
+  ;(globalThis as typeof globalThis & { activeDocument: Document }).activeDocument = doc
+}
 
 describe('RoutineController', () => {
   const baseWeekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
@@ -58,10 +63,9 @@ describe('RoutineController', () => {
     const host: RoutineControllerHost = {
       app,
       plugin,
-      tv: (key, fallback, vars) => {
-        if (!vars) return fallback
-        return fallback.replace(/\{(\w+)\}/g, (_, k) => String(vars[k] ?? `{${k}}`))
-      },
+      // Mirror TaskChuteView.tv so locale-dependent labels resolve through the
+      // real dictionary instead of always falling back to the English default.
+      tv: (key, fallback, vars) => t(`taskChuteView.${key}`, fallback, vars),
       getWeekdayNames: () => [...baseWeekdays],
       reloadTasksAndRestore: jest.fn(async () => {}),
       getCurrentDate: () => new Date('2025-10-09T00:00:00Z'),
@@ -77,6 +81,7 @@ describe('RoutineController', () => {
   }
 
   const createTask = (overrides?: Partial<RoutineTaskShape>): RoutineTaskShape => ({
+    name: 'Sample Task',
     title: 'Sample Task',
     path: 'TASKS/sample.md',
     isRoutine: false,
@@ -88,6 +93,8 @@ describe('RoutineController', () => {
   })
 
   beforeEach(() => {
+    initializeLocaleManager('en')
+    setLocaleOverride('en')
     noticeMock.mockClear()
     document.body.innerHTML = ''
   })
@@ -200,6 +207,63 @@ describe('RoutineController', () => {
     expect(task.routine_weekdays).toEqual([1, 4])
   })
 
+  it('persists and clears Obsidian linkage for an AI routine', async () => {
+    const { host, frontmatterStore } = createHost()
+    const controller = new RoutineController(host)
+    const task = createTask({
+      isRoutine: true,
+      frontmatter: { ai_task: true },
+    })
+    const button = createButton()
+
+    await controller.setRoutineTaskWithDetails(
+      task,
+      button,
+      '07:30',
+      'daily',
+      {
+        interval: 1,
+        enabled: true,
+        obsidianSync: {
+          enabled: true,
+          taskTitle: 'CEO review',
+          matchType: 'contains',
+        },
+      },
+    )
+
+    expect(frontmatterStore.get(task.path)?.obsidian_sync).toEqual({
+      enabled: true,
+      taskTitle: 'CEO review',
+      matchType: 'contains',
+    })
+
+    await controller.setRoutineTaskWithDetails(
+      task,
+      button,
+      '07:30',
+      'daily',
+      { interval: 1, enabled: true, obsidianSync: null },
+    )
+    expect(frontmatterStore.get(task.path)?.obsidian_sync).toBeUndefined()
+  })
+
+  it('shows Obsidian linkage fields only for AI tasks', () => {
+    const { host } = createHost()
+    const controller = new RoutineController(host)
+    const aiTask = createTask({
+      isRoutine: true,
+      frontmatter: { ai_task: true },
+    })
+
+    controller.showRoutineEditModal(aiTask)
+    expect(document.body.querySelector('.obsidian-task-link-fields')).not.toBeNull()
+
+    document.body.innerHTML = ''
+    controller.showRoutineEditModal(createTask({ frontmatter: {} }))
+    expect(document.body.querySelector('.obsidian-task-link-fields')).toBeNull()
+  })
+
   it('prefills routine start date using the task target date', () => {
     const { host } = createHost()
     const controller = new RoutineController(host)
@@ -210,8 +274,8 @@ describe('RoutineController', () => {
 
     controller.showRoutineEditModal(task)
 
-    const overlay = document.body.querySelector('.task-modal-overlay')
-    const dateInputs = overlay?.querySelectorAll('input[type="date"]')
+    const overlay = document.body.querySelector('.modal-container')
+    const dateInputs = overlay?.querySelectorAll<HTMLInputElement>('input[type="date"]')
     expect(dateInputs?.length).toBe(2)
     expect(dateInputs?.[0]?.value).toBe('2025-08-01')
     expect(dateInputs?.[1]?.value).toBe('')
@@ -227,8 +291,8 @@ describe('RoutineController', () => {
 
     controller.showRoutineEditModal(task)
 
-    const overlay = document.body.querySelector('.task-modal-overlay')
-    const dateInputs = overlay?.querySelectorAll('input[type="date"]')
+    const overlay = document.body.querySelector('.modal-container')
+    const dateInputs = overlay?.querySelectorAll<HTMLInputElement>('input[type="date"]')
     expect(dateInputs?.length).toBe(2)
     expect(dateInputs?.[1]?.value).toBe('')
   })
@@ -242,11 +306,69 @@ describe('RoutineController', () => {
 
     controller.showRoutineEditModal(task)
 
-    const overlay = document.body.querySelector('.task-modal-overlay')
-    const dateInputs = overlay?.querySelectorAll('input[type="date"]')
+    const overlay = document.body.querySelector('.modal-container')
+    const dateInputs = overlay?.querySelectorAll<HTMLInputElement>('input[type="date"]')
     expect(dateInputs?.length).toBe(2)
     expect(dateInputs?.[0]?.value).toBe('2025-10-09')
     expect(dateInputs?.[1]?.value).toBe('')
+  })
+
+  it('uses en-US locale for native date inputs when locale is English', () => {
+    setLocaleOverride('en')
+    const { host } = createHost()
+    const controller = new RoutineController(host)
+    const task = createTask({ isRoutine: false })
+
+    controller.showRoutineEditModal(task)
+
+    const overlay = document.body.querySelector('.modal-container')
+    const dateInputs = overlay?.querySelectorAll<HTMLInputElement>('input[type="date"]')
+    expect(dateInputs?.length).toBe(2)
+    expect(dateInputs?.[0]?.getAttribute('lang')).toBe('en-US')
+    expect(dateInputs?.[1]?.getAttribute('lang')).toBe('en-US')
+  })
+
+  it('uses ja-JP locale for native date inputs when locale is Japanese', () => {
+    setLocaleOverride('ja')
+    const { host } = createHost()
+    const controller = new RoutineController(host)
+    const task = createTask({ isRoutine: false })
+
+    controller.showRoutineEditModal(task)
+
+    const overlay = document.body.querySelector('.modal-container')
+    const dateInputs = overlay?.querySelectorAll<HTMLInputElement>('input[type="date"]')
+    expect(dateInputs?.length).toBe(2)
+    expect(dateInputs?.[0]?.getAttribute('lang')).toBe('ja-JP')
+    expect(dateInputs?.[1]?.getAttribute('lang')).toBe('ja-JP')
+  })
+
+  it('shows English end-date placeholder when locale is English', () => {
+    setLocaleOverride('en')
+    const { host } = createHost()
+    const controller = new RoutineController(host)
+    const task = createTask({ isRoutine: false })
+
+    controller.showRoutineEditModal(task)
+
+    const overlay = document.body.querySelector('.modal-container')
+    const displayInputs = overlay?.querySelectorAll('.form-input-icon-wrapper input.form-input--bare')
+    expect(displayInputs?.length).toBe(2)
+    expect(displayInputs?.[1]?.getAttribute('placeholder')).toBe('YYYY-MM-DD')
+  })
+
+  it('shows Japanese end-date placeholder when locale is Japanese', () => {
+    setLocaleOverride('ja')
+    const { host } = createHost()
+    const controller = new RoutineController(host)
+    const task = createTask({ isRoutine: false })
+
+    controller.showRoutineEditModal(task)
+
+    const overlay = document.body.querySelector('.modal-container')
+    const displayInputs = overlay?.querySelectorAll('.form-input-icon-wrapper input.form-input--bare')
+    expect(displayInputs?.length).toBe(2)
+    expect(displayInputs?.[1]?.getAttribute('placeholder')).toBe('年/月/日')
   })
 
   it('prevents Enter key presses inside routine modal inputs from closing the modal', () => {
@@ -256,7 +378,7 @@ describe('RoutineController', () => {
 
     controller.showRoutineEditModal(task)
 
-    const overlay = document.body.querySelector('.task-modal-overlay')
+    const overlay = document.body.querySelector('.modal-container')
     expect(overlay).not.toBeNull()
 
     const targets: HTMLElement[] = []
@@ -280,6 +402,44 @@ describe('RoutineController', () => {
     })
 
     expect(document.body.contains(overlay)).toBe(true)
+  })
+
+  it('removes monthday outside listener from the document that registered it', () => {
+    const originalActiveDocument = activeDocument
+    const sourceDoc = document.implementation.createHTMLDocument('source')
+    const focusedDoc = document.implementation.createHTMLDocument('focused')
+    const sourceAdd = jest.spyOn(sourceDoc, 'addEventListener')
+    const sourceRemove = jest.spyOn(sourceDoc, 'removeEventListener')
+    const focusedRemove = jest.spyOn(focusedDoc, 'removeEventListener')
+    const { host } = createHost()
+    const controller = new RoutineController(host)
+    const task = createTask({
+      isRoutine: true,
+      routine_type: 'monthly_date',
+      routine_monthdays: [1],
+    })
+
+    try {
+      setActiveDocument(sourceDoc)
+      controller.showRoutineEditModal(task)
+
+      expect(sourceAdd).toHaveBeenCalledWith('click', expect.any(Function))
+
+      setActiveDocument(focusedDoc)
+      const cancelButton = sourceDoc.querySelector<HTMLButtonElement>('.form-button.cancel')
+      expect(cancelButton).not.toBeNull()
+      cancelButton?.click()
+
+      expect(sourceRemove).toHaveBeenCalledWith('click', expect.any(Function))
+      expect(focusedRemove).not.toHaveBeenCalledWith('click', expect.any(Function))
+    } finally {
+      sourceDoc.querySelector<HTMLElement>('.modal-container')?.remove()
+      focusedDoc.querySelector<HTMLElement>('.modal-container')?.remove()
+      setActiveDocument(originalActiveDocument)
+      sourceAdd.mockRestore()
+      sourceRemove.mockRestore()
+      focusedRemove.mockRestore()
+    }
   })
 
   it('sets target_date when setting routine with enabled=false', async () => {
@@ -314,6 +474,26 @@ describe('RoutineController', () => {
     const fm = frontmatterStore.get(task.path)
     expect(fm?.routine_enabled).toBe(false)
     expect(fm?.target_date).toBe('2025-11-30')
+  })
+
+  it('sets target_date when disabling a weekly routine due on current view date', async () => {
+    const { host, frontmatterStore } = createHost({
+      getCurrentDate: () => new Date('2025-10-09T00:00:00Z'), // Thu (4)
+    })
+    const controller = new RoutineController(host)
+    const task = createTask({ isRoutine: false })
+    const button = createButton()
+
+    await controller.setRoutineTaskWithDetails(task, button, '09:00', 'weekly', {
+      weekdays: [4],
+      interval: 1,
+      enabled: false,
+    })
+
+    const fm = frontmatterStore.get(task.path)
+    expect(fm?.routine_enabled).toBe(false)
+    expect(fm?.routine_weekday).toBe(4)
+    expect(fm?.target_date).toBe('2025-10-09')
   })
 
   it('does not set target_date when setting routine with enabled=true', async () => {

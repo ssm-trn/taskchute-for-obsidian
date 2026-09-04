@@ -1,10 +1,11 @@
-import { App, Notice, TFile } from "obsidian"
+import { App, Modal, Notice, TFile } from 'obsidian'
 
-import { t } from "../../../i18n"
+import { t, getCurrentLocale } from "../../../i18n"
 import { DATE_FORMAT_DISPLAY } from "../../../constants"
 
 import {
   RoutineFrontmatter,
+  RoutineMonthday,
   RoutineWeek,
   TaskChutePluginLike,
   RoutineType,
@@ -15,8 +16,13 @@ import {
   setScheduledTime,
 } from "../../../utils/fieldMigration"
 import { getToday } from "../../../utils/date"
-import { applyRoutineFrontmatterMerge } from "../utils/RoutineFrontmatterUtils"
-import { attachCloseButtonIcon } from "../../../ui/components/iconUtils"
+import { applyRoutineFrontmatterMerge, resolveTargetDateOnDisable } from "../utils/RoutineFrontmatterUtils"
+import { attachCalendarButtonIcon } from "../../../ui/components/iconUtils"
+import { createModalFooter } from "../../../ui/components/modalFooter"
+import {
+  createObsidianTaskLinkFields,
+  type ObsidianTaskLinkFieldsController,
+} from "../../ai-task/ui/ObsidianTaskLinkFields"
 
 interface TaskChuteViewLike {
   reloadTasksAndRestore?(options?: { runBoundaryCheck?: boolean }): unknown
@@ -41,21 +47,14 @@ const WEEK_OPTION_DEFAULTS: Array<{ value: RoutineWeek; label: string }> = [
 
 const DEFAULT_DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 
-/**
- * Custom modal implementation that doesn't use Obsidian's Modal class.
- * This allows full control over the close button styling on mobile.
- */
-export default class RoutineEditModal {
-  private readonly app: App
+export default class RoutineEditModal extends Modal {
   private readonly plugin: TaskChutePluginLike
   private readonly file: TFile
   private readonly onSaved?: (frontmatter: RoutineFrontmatter) => void
   private readonly onClosed?: () => void
   private monthdayOutsideClickHandler: ((event: MouseEvent) => void) | null = null
-  private escapeKeyHandler: ((event: KeyboardEvent) => void) | null = null
-
-  private modalEl: HTMLDivElement | null = null
-  private contentEl: HTMLDivElement | null = null
+  private monthdayOutsideClickDocument: Document | null = null
+  private obsidianTaskLinkFields: ObsidianTaskLinkFieldsController | null = null
 
   constructor(
     app: App,
@@ -64,7 +63,7 @@ export default class RoutineEditModal {
     onSaved?: (frontmatter: RoutineFrontmatter) => void,
     onClosed?: () => void,
   ) {
-    this.app = app
+    super(app)
     this.plugin = plugin
     this.file = file
     this.onSaved = onSaved
@@ -119,87 +118,42 @@ export default class RoutineEditModal {
     )
   }
 
-  open(): void {
-    // Create overlay
-    this.modalEl = document.createElement("div")
-    this.modalEl.className = "task-modal-overlay"
-
-    // Create modal content container
-    this.contentEl = this.modalEl.createEl("div", { cls: "task-modal-content routine-edit-modal" })
-
-    // Create header with title and close button
-    const header = this.contentEl.createEl("div", { cls: "modal-header" })
-    header.createEl("h3", {
-      text: this.tv("title", `Routine settings for "${this.file.basename}"`, {
+  onOpen(): void {
+    this.modalEl.addClass('taskchute-modal', 'taskchute-modal--no-close', 'routine-edit-modal')
+    this.setTitle(
+      this.tv("title", `Routine settings for "${this.file.basename}"`, {
         name: this.file.basename,
       }),
-    })
-    const closeButton = header.createEl("button", {
-      cls: "modal-close-button",
-      attr: {
-        "aria-label": t("common.close", "Close"),
-        type: "button",
-      },
-    })
-    attachCloseButtonIcon(closeButton)
-    closeButton.addEventListener("click", () => this.close())
-
-    // Build the form content
-    this.buildFormContent()
-
-    // Add to DOM
-    document.body.appendChild(this.modalEl)
-
-    // Prevent parent Obsidian Modal focus trap from stealing focus
-    // (focusin propagation to document triggers the parent's focus redirect)
-    this.modalEl.addEventListener("focusin", (e) => e.stopPropagation())
-    this.modalEl.addEventListener("mousedown", (e) => e.stopPropagation())
-    this.modalEl.addEventListener("click", (e) => e.stopPropagation())
-
-    // Close on Escape key
-    this.escapeKeyHandler = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        this.close()
-      }
-    }
-    document.addEventListener("keydown", this.escapeKeyHandler)
+    )
+    this.buildFormContent(this.contentEl.doc)
   }
 
-  close(): void {
-    // Cleanup event listeners
+  onClose(): void {
+    this.obsidianTaskLinkFields?.destroy()
+    this.obsidianTaskLinkFields = null
     if (this.monthdayOutsideClickHandler) {
-      document.removeEventListener(
+      const listenerDocument = this.monthdayOutsideClickDocument ?? activeDocument
+      listenerDocument.removeEventListener(
         "click",
         this.monthdayOutsideClickHandler,
         true,
       )
       this.monthdayOutsideClickHandler = null
+      this.monthdayOutsideClickDocument = null
     }
-    if (this.escapeKeyHandler) {
-      document.removeEventListener("keydown", this.escapeKeyHandler)
-      this.escapeKeyHandler = null
-    }
-
-    // Remove from DOM
-    if (this.modalEl) {
-      this.modalEl.remove()
-      this.modalEl = null
-      this.contentEl = null
-    }
-
+    this.contentEl.empty()
     this.onClosed?.()
   }
 
-  private buildFormContent(): void {
-    if (!this.contentEl) return
+  private buildFormContent(modalDocument: Document): void {
 
     const frontmatter = this.getFrontmatterSnapshot()
     const initialType = this.normalizeRoutineType(frontmatter.routine_type)
 
-    const form = this.contentEl.createEl("div", { cls: "routine-form" })
+    const form = this.contentEl.createDiv( { cls: "routine-form" })
 
     // Type selector
-    const typeGroup = form.createEl("div", { cls: "form-group" })
+    const typeGroup = form.createDiv( { cls: "form-group" })
     typeGroup.createEl("label", {
       text: this.tv("fields.typeLabel", "Type:"),
     })
@@ -210,7 +164,7 @@ export default class RoutineEditModal {
     typeSelect.value = initialType
 
     // Start time
-    const timeGroup = form.createEl("div", { cls: "form-group" })
+    const timeGroup = form.createDiv( { cls: "form-group" })
     timeGroup.createEl("label", {
       text: this.tv("fields.startTimeLabel", "Scheduled time:"),
     })
@@ -221,12 +175,12 @@ export default class RoutineEditModal {
     // when the modal opens (mobile touch event propagation issue)
     // Use disabled attribute which is more reliable than pointer-events
     timeInput.disabled = true
-    setTimeout(() => {
+    window.setTimeout(() => {
       timeInput.disabled = false
     }, 500)
 
     // Interval
-    const intervalGroup = form.createEl("div", { cls: "form-group" })
+    const intervalGroup = form.createDiv( { cls: "form-group" })
     intervalGroup.createEl("label", {
       text: this.tv("fields.intervalLabel", "Interval:"),
     })
@@ -240,17 +194,20 @@ export default class RoutineEditModal {
     )
 
     // Start / End dates
-    const datesGroup = form.createEl("div", {
+    const datesGroup = form.createDiv( {
       cls: "form-group form-group--date-range",
     })
     datesGroup.createEl("label", {
       text: this.tv("fields.startDateLabel", "Start date:"),
     })
-    const startInput = datesGroup.createEl("input", { type: "date" })
-    startInput.value =
-      typeof frontmatter.routine_start === "string"
-        ? frontmatter.routine_start
-        : ""
+    const startValue = typeof frontmatter.routine_start === "string"
+      ? frontmatter.routine_start
+      : ""
+    const startInput = this.createDateInputWithIcon(
+      datesGroup,
+      startValue,
+      this.tv("fields.startDateLabel", "Start date:"),
+    )
     const endLabel = datesGroup.createEl("label", {
       text: this.tv("fields.endDateLabel", "End date:"),
     })
@@ -258,12 +215,15 @@ export default class RoutineEditModal {
       "routine-form__inline-label",
       "routine-form__inline-label--gap",
     )
-    const endInput = datesGroup.createEl("input", { type: "date" })
-    endInput.value =
-      typeof frontmatter.routine_end === "string" ? frontmatter.routine_end : ""
+    const endValue = typeof frontmatter.routine_end === "string" ? frontmatter.routine_end : ""
+    const endInput = this.createDateInputWithIcon(
+      datesGroup,
+      endValue,
+      this.tv("fields.endDateLabel", "End date:"),
+    )
 
     // Enabled toggle
-    const enabledGroup = form.createEl("div", {
+    const enabledGroup = form.createDiv( {
       cls: "form-group form-group--inline",
     })
     const enabledLabel = enabledGroup.createEl("label", {
@@ -274,7 +234,7 @@ export default class RoutineEditModal {
     enabledToggle.checked = frontmatter.routine_enabled !== false
 
     // Weekly controls
-    const weeklyGroup = form.createEl("div", {
+    const weeklyGroup = form.createDiv( {
       cls: "form-group routine-form__weekly routine-chip-panel",
       attr: { "data-kind": "weekly" },
     })
@@ -292,7 +252,7 @@ export default class RoutineEditModal {
       cls: "form-label routine-monthly-group__heading",
     })
     monthlyLabel.classList.add("is-hidden")
-    const monthlyGroup = form.createEl("div", {
+    const monthlyGroup = form.createDiv( {
       cls: "form-group routine-form__monthly routine-chip-panel",
       attr: { "data-kind": "monthly" },
     })
@@ -318,7 +278,7 @@ export default class RoutineEditModal {
       frontmatter,
     )
 
-    const monthlyDateGroup = form.createEl("div", {
+    const monthlyDateGroup = form.createDiv( {
       cls: "form-group routine-form__monthly-date",
       attr: { "data-kind": "monthly_date" },
     })
@@ -326,7 +286,7 @@ export default class RoutineEditModal {
       text: this.tv("fields.monthDaysLabel", "Dates (multi-select):"),
     })
     monthdayLabel.classList.add("routine-form__inline-label")
-    const monthdaySelect = monthlyDateGroup.createEl("div", {
+    const monthdaySelect = monthlyDateGroup.createDiv( {
       cls: "routine-monthday-select",
     })
     const monthdayTrigger = monthdaySelect.createEl("button", {
@@ -337,10 +297,10 @@ export default class RoutineEditModal {
         "aria-expanded": "false",
       },
     })
-    const monthdayDropdown = monthdaySelect.createEl("div", {
+    const monthdayDropdown = monthdaySelect.createDiv( {
       cls: "routine-monthday-dropdown is-hidden",
     })
-    const monthdayOptions = monthdayDropdown.createEl("div", {
+    const monthdayOptions = monthdayDropdown.createDiv( {
       cls: "routine-monthday-options",
     })
     const monthdayCheckboxes: HTMLInputElement[] = []
@@ -352,7 +312,7 @@ export default class RoutineEditModal {
         type: "checkbox",
         attr: { value: String(day) },
       })
-      option.createEl("span", {
+      option.createSpan( {
         text: this.tv("labels.monthdayNth", "{day}", { day }),
         cls: "routine-monthday-option__label",
       })
@@ -366,7 +326,7 @@ export default class RoutineEditModal {
         type: "checkbox",
         attr: { value: "last" },
       })
-      option.createEl("span", {
+      option.createSpan( {
         text: this.tv("labels.monthdayLast", "Last day"),
         cls: "routine-monthday-option__label",
       })
@@ -411,8 +371,9 @@ export default class RoutineEditModal {
     }
     // Use capture phase so outside-click detection still runs even when
     // modal overlay stops bubbling click events.
-    document.addEventListener("click", handleMonthdayOutsideClick, true)
+    modalDocument.addEventListener("click", handleMonthdayOutsideClick, true)
     this.monthdayOutsideClickHandler = handleMonthdayOutsideClick
+    this.monthdayOutsideClickDocument = modalDocument
 
     const updateVisibility = () => {
       const selected = this.normalizeRoutineType(typeSelect.value)
@@ -431,25 +392,45 @@ export default class RoutineEditModal {
     updateVisibility()
     typeSelect.addEventListener("change", updateVisibility)
 
-    // Buttons
-    const buttonRow = this.contentEl.createEl("div", {
-      cls: "routine-editor__buttons",
-    })
-    const saveButton = buttonRow.createEl("button", {
-      text: this.tv("fields.saveButton", "Save"),
-    })
-    saveButton.classList.add(
-      "routine-editor__button",
-      "routine-editor__button--primary",
-    )
-    const cancelButton = buttonRow.createEl("button", {
-      text: this.tv("fields.cancelButton", "Cancel"),
-    })
-    cancelButton.classList.add("routine-editor__button")
+    if (frontmatter.ai_task === true) {
+      this.obsidianTaskLinkFields = createObsidianTaskLinkFields({
+        parent: form,
+        doc: modalDocument,
+        app: this.app,
+        initialValue: frontmatter.obsidian_sync,
+        excludePath: this.file.path,
+        taskFolderPath: this.plugin.pathManager?.getTaskFolderPath?.(),
+        translate: (key, fallback) =>
+          this.tv(`obsidianLink.${key}`, fallback),
+      })
+    }
+
+    // Cancel is declared first so the row reads Cancel-then-Save like every
+    // other dialog; this one used to build them the other way round.
+    let saveButton!: HTMLButtonElement
+    let cancelButton!: HTMLButtonElement
+    createModalFooter(this.contentEl, [
+      {
+        text: this.tv("fields.cancelButton", "Cancel"),
+        role: "cancel",
+        ref: (button) => {
+          cancelButton = button
+        },
+      },
+      {
+        text: this.tv("fields.saveButton", "Save"),
+        role: "primary",
+        ref: (button) => {
+          saveButton = button
+        },
+      },
+    ])
 
     saveButton.addEventListener("click", () => {
       void (async () => {
         const errors: string[] = []
+        const obsidianTaskLinkError = this.obsidianTaskLinkFields?.validate()
+        if (obsidianTaskLinkError) errors.push(obsidianTaskLinkError)
         const routineType = this.normalizeRoutineType(typeSelect.value)
         const interval = Math.max(1, Number(intervalInput.value || 1))
         if (!Number.isFinite(interval) || interval < 1) {
@@ -461,11 +442,11 @@ export default class RoutineEditModal {
           )
         }
 
-        const start = (startInput.value || "").trim()
-        const end = (endInput.value || "").trim()
-        const isDate = (value: string) =>
-          !value || /^\d{4}-\d{2}-\d{2}$/.test(value)
-        if (!isDate(start)) {
+        const resolvedStart = this.resolveDateInputValue(startInput)
+        const resolvedEnd = this.resolveDateInputValue(endInput)
+        const start = resolvedStart ?? ""
+        const end = resolvedEnd ?? ""
+        if (resolvedStart === null) {
           errors.push(
             this.tv(
               "errors.startDateFormat",
@@ -473,7 +454,7 @@ export default class RoutineEditModal {
             ),
           )
         }
-        if (!isDate(end)) {
+        if (resolvedEnd === null) {
           errors.push(
             this.tv(
               "errors.endDateFormat",
@@ -570,27 +551,6 @@ export default class RoutineEditModal {
               hadTemporaryMoveDate,
             })
 
-            // Set target_date when disabling routine (after merge which deletes it)
-            if (!enabledToggle.checked) {
-              fmRecord['target_date'] =
-                wasEnabled || !previousTargetDate
-                  ? this.getCurrentViewDateString()
-                  : previousTargetDate
-            }
-
-            // Notify only when target_date is truly removed from final frontmatter
-            const finalTargetDate = fmRecord["target_date"]
-            const hasFinalTargetDate =
-              typeof finalTargetDate === "string" && finalTargetDate.length > 0
-            if (hadTargetDate && !hasFinalTargetDate) {
-              new Notice(
-                this.tv(
-                  "notices.legacyTargetDateRemoved",
-                  "Removed legacy target_date automatically.",
-                ),
-              )
-            }
-
             // Clean up values that should be removed
             if (!timeValue) setScheduledTime(fm, undefined, { preferNew: true })
             if (!start) delete fm.routine_start
@@ -653,6 +613,43 @@ export default class RoutineEditModal {
               }
             }
 
+            if (!enabledToggle.checked) {
+              const newTargetDate = resolveTargetDateOnDisable(
+                fmRecord,
+                this.getCurrentViewDateString(),
+                { wasEnabled, previousTargetDate },
+              )
+              if (newTargetDate) {
+                fmRecord.target_date = newTargetDate
+                delete fmRecord.routine_disabled_without_target_date
+              } else {
+                delete fmRecord.target_date
+                fmRecord.routine_disabled_without_target_date = true
+              }
+            } else {
+              delete fmRecord.routine_disabled_without_target_date
+            }
+
+            const obsidianTaskLink = this.obsidianTaskLinkFields?.getValue()
+            if (obsidianTaskLink) {
+              fm.obsidian_sync = obsidianTaskLink
+            } else {
+              delete fm.obsidian_sync
+            }
+
+            // Notify only when target_date is truly removed from final frontmatter
+            const finalTargetDate = fmRecord["target_date"]
+            const hasFinalTargetDate =
+              typeof finalTargetDate === "string" && finalTargetDate.length > 0
+            if (hadTargetDate && !hasFinalTargetDate) {
+              new Notice(
+                this.tv(
+                  "notices.legacyTargetDateRemoved",
+                  "Removed legacy target_date automatically.",
+                ),
+              )
+            }
+
             updatedFrontmatter = { ...fm }
             return fm
           },
@@ -675,7 +672,7 @@ export default class RoutineEditModal {
     return {
       isRoutine: true,
       name: this.file.basename ?? "untitled",
-    } as RoutineFrontmatter
+    }
   }
 
   private normalizeRoutineType(type: unknown): RoutineType {
@@ -695,10 +692,10 @@ export default class RoutineEditModal {
 
   private normalizeMonthdaySelection(
     days: Array<number | "last">,
-  ): Array<number | "last"> {
+  ): RoutineMonthday[] {
     return days
       .filter(
-        (day): day is number | "last" =>
+        (day): day is RoutineMonthday =>
           day === "last" || (typeof day === "number" && day >= 1 && day <= 31),
       )
       .sort((a, b) => {
@@ -863,16 +860,16 @@ export default class RoutineEditModal {
     labelText: string,
     options: Array<{ value: string; label: string }>,
   ): HTMLInputElement[] {
-    const fieldset = parent.createEl("div", { cls: "routine-chip-fieldset" })
-    fieldset.createEl("div", { cls: "routine-chip-fieldset__label", text: labelText })
-    const chipContainer = fieldset.createEl("div", { cls: "routine-chip-fieldset__chips" })
+    const fieldset = parent.createDiv( { cls: "routine-chip-fieldset" })
+    fieldset.createDiv( { cls: "routine-chip-fieldset__label", text: labelText })
+    const chipContainer = fieldset.createDiv( { cls: "routine-chip-fieldset__chips" })
     return options.map(({ value, label }) => {
       const chip = chipContainer.createEl("label", { cls: "routine-chip" })
       const checkbox = chip.createEl("input", {
         type: "checkbox",
         value,
       })
-      chip.createEl("span", { text: label, cls: "routine-chip__text" })
+      chip.createSpan( { text: label, cls: "routine-chip__text" })
       return checkbox
     })
   }
@@ -963,5 +960,130 @@ export default class RoutineEditModal {
       return `${y}-${m}-${d}`
     }
     return getToday()
+  }
+
+  private createDateInputWithIcon(
+    container: HTMLElement,
+    value: string,
+    ariaLabel: string,
+  ): HTMLInputElement {
+    const wrapper = container.createDiv( { cls: "form-input-icon-wrapper" })
+    const localeCode = getCurrentLocale() === "ja" ? "ja-JP" : "en-US"
+    const placeholder = this.tv("fields.datePlaceholder", "YYYY-MM-DD")
+    const displayInput = wrapper.createEl("input", {
+      type: "text",
+      cls: "form-input--date form-input--bare",
+      value: this.formatDateForDisplay(value),
+      attr: {
+        placeholder,
+        "aria-label": ariaLabel,
+      },
+    })
+    displayInput.setAttribute("inputmode", "numeric")
+    displayInput.setAttribute("autocomplete", "off")
+
+    const input = wrapper.createEl("input", {
+      type: "date",
+      cls: "form-input--date form-input--date-native",
+      value,
+    })
+    input.setAttribute("lang", localeCode)
+    input.setAttribute("tabindex", "-1")
+    input.setAttribute("aria-hidden", "true")
+
+    const extendedInput = input as HTMLInputElement & { __displayInput?: HTMLInputElement }
+    extendedInput.__displayInput = displayInput
+
+    const syncDisplayFromNative = () => {
+      displayInput.value = this.formatDateForDisplay(input.value)
+    }
+    const syncNativeFromDisplay = () => {
+      const normalized = this.normalizeDateInputText(displayInput.value)
+      if (normalized === null) return
+      input.value = normalized
+      displayInput.value = this.formatDateForDisplay(normalized)
+    }
+    input.addEventListener("change", syncDisplayFromNative)
+    displayInput.addEventListener("change", syncNativeFromDisplay)
+    displayInput.addEventListener("blur", syncNativeFromDisplay)
+
+    const button = wrapper.createEl("button", {
+      type: "button",
+      cls: "form-input-icon-button",
+      attr: {
+        "aria-label": ariaLabel,
+        title: ariaLabel,
+      },
+    })
+    attachCalendarButtonIcon(button)
+    button.addEventListener("click", (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      const picker = input as HTMLInputElement & { showPicker?: () => void }
+      if (picker.showPicker) {
+        picker.showPicker()
+      } else {
+        input.focus()
+        input.click()
+      }
+    })
+    return input
+  }
+
+  private resolveDateInputValue(input: HTMLInputElement): string | null {
+    const displayInput = (input as HTMLInputElement & { __displayInput?: HTMLInputElement }).__displayInput
+    const raw = (displayInput?.value ?? input.value ?? "").trim()
+    const normalized = this.normalizeDateInputText(raw)
+    if (normalized === null) return null
+    input.value = normalized
+    if (displayInput) {
+      displayInput.value = this.formatDateForDisplay(normalized)
+    }
+    return normalized
+  }
+
+  private normalizeDateInputText(raw: string): string | null {
+    if (!raw) return ""
+    const isoMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+    if (isoMatch) {
+      return this.toIsoDate(
+        parseInt(isoMatch[1] ?? "", 10),
+        parseInt(isoMatch[2] ?? "", 10),
+        parseInt(isoMatch[3] ?? "", 10),
+      )
+    }
+    const slashYmdMatch = raw.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/)
+    if (slashYmdMatch) {
+      return this.toIsoDate(
+        parseInt(slashYmdMatch[1] ?? "", 10),
+        parseInt(slashYmdMatch[2] ?? "", 10),
+        parseInt(slashYmdMatch[3] ?? "", 10),
+      )
+    }
+    if (getCurrentLocale() !== "ja") {
+      const slashMdyMatch = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/)
+      if (slashMdyMatch) {
+        return this.toIsoDate(
+          parseInt(slashMdyMatch[3] ?? "", 10),
+          parseInt(slashMdyMatch[1] ?? "", 10),
+          parseInt(slashMdyMatch[2] ?? "", 10),
+        )
+      }
+    }
+    return null
+  }
+
+  private toIsoDate(year: number, month: number, day: number): string | null {
+    if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null
+    const date = new Date(year, month - 1, day)
+    if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null
+    return `${year.toString().padStart(4, "0")}-${month.toString().padStart(2, "0")}-${day.toString().padStart(2, "0")}`
+  }
+
+  private formatDateForDisplay(value: string): string {
+    if (!value) return ""
+    if (getCurrentLocale() === "ja") return value.replace(/-/g, "/")
+    return value
   }
 }

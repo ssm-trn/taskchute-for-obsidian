@@ -5,9 +5,16 @@ module.exports = {
   testMatch: ['**/*.test.[tj]s?(x)'],
   moduleNameMapper: {
     '^obsidian$': '<rootDir>/__mocks__/obsidian.js',
+    // Real xterm probes canvas APIs jsdom lacks, and tests always mock the
+    // TerminalViewAdapter anyway (never instantiate real xterm in jsdom).
+    '^@xterm/xterm$': '<rootDir>/tests/setup/xterm-stub.js',
   },
   transform: {
     '^.+\\.tsx?$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.test.json' }],
   },
-  verbose: true,
+  setupFilesAfterEnv: [
+    '<rootDir>/tests/setup/web-platform-globals.ts',
+    '<rootDir>/tests/setup/obsidian-dom-globals.ts',
+    '<rootDir>/tests/setup/console-silence.ts',
+  ],
 };

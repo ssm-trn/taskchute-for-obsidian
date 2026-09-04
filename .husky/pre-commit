@@ -1,6 +1,7 @@
 PATH="/Users/hiroyaiizuka/.local/share/mise/installs/node/24.8.0/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 export PATH
 
-npm run lint
-
-npm test
+# Commit-time gate is lint only, and only over the staged files. Typecheck and
+# the test suites moved to CI (.github/workflows/test.yml) so committing stays
+# fast; run them yourself with npm run typecheck / npm run test:unit.
+npm run lint:staged

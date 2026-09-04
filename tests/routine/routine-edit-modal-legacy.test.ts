@@ -7,9 +7,18 @@ import type { App } from 'obsidian'
 import RoutineEditModal from '../../src/features/routine/modals/RoutineEditModal'
 import type { RoutineFrontmatter, TaskChutePluginLike } from '../../src/types'
 
-jest.mock('obsidian')
+// Automocking obsidian would strip `Modal.open()` of its behaviour, and the
+// routine editor is a Modal now. Keep the rest automocked.
+jest.mock('obsidian', () => ({
+  ...jest.createMockFromModule<Record<string, unknown>>('obsidian'),
+  Modal: jest.requireActual('obsidian').Modal,
+}))
 
 const NoticeMock = Notice as unknown as jest.Mock
+
+const setActiveDocument = (doc: Document): void => {
+  ;(globalThis as typeof globalThis & { activeDocument: Document }).activeDocument = doc
+}
 
 const ensureCreateEl = () => {
   const proto = HTMLElement.prototype as unknown as {
@@ -50,8 +59,11 @@ const ensureCreateEl = () => {
   }
 }
 
+/** The jest manual mock's TFile constructor accepts a path; the real one does not. */
+const MockedTFile = TFile as unknown as new (path?: string) => TFile
+
 const createFile = (path: string): TFile => {
-  const file = new TFile(path)
+  const file = new MockedTFile(path)
   const proto = (TFile as unknown as { prototype?: unknown }).prototype ?? Object.getPrototypeOf(file)
   if (Object.getPrototypeOf(file) !== proto && proto) {
     Object.setPrototypeOf(file, proto)
@@ -64,7 +76,12 @@ const createFile = (path: string): TFile => {
 
 const createApp = (
   frontmatter: RoutineFrontmatter,
-  options?: { currentDate?: Date; viewDates?: Date[]; activeLeafIndex?: number },
+  options?: {
+    currentDate?: Date
+    viewDates?: Date[]
+    activeLeafIndex?: number
+    taskTitles?: string[]
+  },
 ): App =>
   (() => {
     const viewDates = options?.viewDates ?? [options?.currentDate ?? new Date(2025, 10, 30)]
@@ -77,6 +94,11 @@ const createApp = (
     const activeLeaf = leaves[options?.activeLeafIndex ?? 0] ?? leaves[0]
 
     return {
+    vault: {
+      getMarkdownFiles: jest.fn(() =>
+        (options?.taskTitles ?? []).map((title) => createFile(`TASKS/${title}.md`)),
+      ),
+    },
     metadataCache: {
       getFileCache: jest.fn(() => ({ frontmatter })),
     },
@@ -107,17 +129,17 @@ describe('RoutineEditModal legacy frontmatter', () => {
   })
 
   it('prefills legacy monthly weeks and weekdays arrays', () => {
-    const frontmatter: RoutineFrontmatter = {
+    const frontmatter = {
       routine_type: 'monthly',
       monthly_weeks: [0, 2, 'last'],
       monthly_weekdays: [1, 4],
-    }
+    } as unknown as RoutineFrontmatter
     const app = createApp(frontmatter)
     const modal = new RoutineEditModal(app, createPlugin(), createFile('TASKS/sample.md'))
 
     modal.open()
 
-    const overlay = document.body.querySelector('.task-modal-overlay')
+    const overlay = document.body.querySelector('.modal-container')
     expect(overlay).not.toBeNull()
     const monthlyGroup = overlay?.querySelector('.routine-form__monthly')
     expect(monthlyGroup).not.toBeNull()
@@ -143,17 +165,17 @@ describe('RoutineEditModal legacy frontmatter', () => {
   })
 
   it('converts legacy zero-based monthly_week to 1-based selection', () => {
-    const frontmatter: RoutineFrontmatter = {
+    const frontmatter = {
       routine_type: 'monthly',
       monthly_week: 0,
       monthly_weekday: 2,
-    }
+    } as unknown as RoutineFrontmatter
     const app = createApp(frontmatter)
     const modal = new RoutineEditModal(app, createPlugin(), createFile('TASKS/sample.md'))
 
     modal.open()
 
-    const overlay = document.body.querySelector('.task-modal-overlay')
+    const overlay = document.body.querySelector('.modal-container')
     expect(overlay).not.toBeNull()
     const monthlyGroup = overlay?.querySelector('.routine-form__monthly')
     expect(monthlyGroup).not.toBeNull()
@@ -173,15 +195,15 @@ describe('RoutineEditModal legacy frontmatter', () => {
   })
 
   it('closes monthly date dropdown when clicking outside selector within modal', () => {
-    const frontmatter: RoutineFrontmatter = {
+    const frontmatter = {
       routine_type: 'monthly_date',
-    }
+    } as unknown as RoutineFrontmatter
     const app = createApp(frontmatter)
     const modal = new RoutineEditModal(app, createPlugin(), createFile('TASKS/sample.md'))
 
     modal.open()
 
-    const overlay = document.body.querySelector('.task-modal-overlay')
+    const overlay = document.body.querySelector('.modal-container')
     expect(overlay).not.toBeNull()
 
     const trigger = overlay?.querySelector('.routine-monthday-trigger') as HTMLButtonElement
@@ -200,13 +222,48 @@ describe('RoutineEditModal legacy frontmatter', () => {
     modal.close()
   })
 
+  it('removes the monthday listener from the document that registered it', () => {
+    const originalActiveDocument = activeDocument
+    const sourceDoc = document.implementation.createHTMLDocument('source')
+    const focusedDoc = document.implementation.createHTMLDocument('focused')
+    const sourceAdd = jest.spyOn(sourceDoc, 'addEventListener')
+    const sourceRemove = jest.spyOn(sourceDoc, 'removeEventListener')
+    const focusedRemove = jest.spyOn(focusedDoc, 'removeEventListener')
+    const frontmatter = {
+      routine_type: 'monthly_date',
+    } as unknown as RoutineFrontmatter
+    const app = createApp(frontmatter)
+    const modal = new RoutineEditModal(app, createPlugin(), createFile('TASKS/sample.md'))
+
+    try {
+      setActiveDocument(sourceDoc)
+      modal.open()
+
+      // Escape is Obsidian's scope now; only the monthday dropdown still binds
+      // a document listener of its own.
+      expect(sourceAdd).toHaveBeenCalledWith('click', expect.any(Function), true)
+
+      setActiveDocument(focusedDoc)
+      modal.close()
+
+      expect(sourceRemove).toHaveBeenCalledWith('click', expect.any(Function), true)
+      expect(focusedRemove).not.toHaveBeenCalledWith('click', expect.any(Function), true)
+    } finally {
+      modal.close()
+      setActiveDocument(originalActiveDocument)
+      sourceAdd.mockRestore()
+      sourceRemove.mockRestore()
+      focusedRemove.mockRestore()
+    }
+  })
+
   it('uses current view date as target_date when disabling routine on save', async () => {
-    const frontmatter: RoutineFrontmatter = {
+    const frontmatter = {
       isRoutine: true,
       routine_type: 'daily',
       routine_interval: 1,
       routine_enabled: true,
-    }
+    } as RoutineFrontmatter
     const app = createApp(frontmatter, {
       currentDate: new Date(2025, 11, 24),
     })
@@ -214,11 +271,11 @@ describe('RoutineEditModal legacy frontmatter', () => {
 
     modal.open()
 
-    const overlay = document.body.querySelector('.task-modal-overlay')
+    const overlay = document.body.querySelector('.modal-container')
     expect(overlay).not.toBeNull()
 
     const enabledToggle = overlay?.querySelector('.form-group--inline input[type="checkbox"]') as HTMLInputElement
-    const saveButton = overlay?.querySelector('.routine-editor__button--primary') as HTMLButtonElement
+    const saveButton = overlay?.querySelector('.modal-button-container .form-button.create') as HTMLButtonElement
     expect(enabledToggle).toBeTruthy()
     expect(saveButton).toBeTruthy()
 
@@ -230,14 +287,54 @@ describe('RoutineEditModal legacy frontmatter', () => {
     expect((frontmatter as Record<string, unknown>).target_date).toBe('2025-12-24')
   })
 
+  it('re-evaluates target_date after applying weekly selection when disabling on save', async () => {
+    const frontmatter = {
+      isRoutine: true,
+      routine_type: 'daily',
+      routine_interval: 1,
+      routine_enabled: true,
+    } as RoutineFrontmatter
+    const app = createApp(frontmatter, {
+      currentDate: new Date(2025, 11, 24), // Wed (3)
+    })
+    const modal = new RoutineEditModal(app, createPlugin(), createFile('TASKS/sample.md'))
+
+    modal.open()
+
+    const overlay = document.body.querySelector('.modal-container')
+    expect(overlay).not.toBeNull()
+
+    const typeSelect = overlay?.querySelector('select') as HTMLSelectElement
+    const enabledToggle = overlay?.querySelector('.form-group--inline input[type="checkbox"]') as HTMLInputElement
+    const weeklyCheckbox = overlay?.querySelector('.routine-form__weekly input[value="3"]') as HTMLInputElement
+    const saveButton = overlay?.querySelector('.modal-button-container .form-button.create') as HTMLButtonElement
+    expect(typeSelect).toBeTruthy()
+    expect(enabledToggle).toBeTruthy()
+    expect(weeklyCheckbox).toBeTruthy()
+    expect(saveButton).toBeTruthy()
+
+    typeSelect.value = 'weekly'
+    typeSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    weeklyCheckbox.checked = true
+    weeklyCheckbox.dispatchEvent(new Event('change', { bubbles: true }))
+    enabledToggle.checked = false
+    saveButton.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(frontmatter.routine_type).toBe('weekly')
+    expect(frontmatter.routine_weekday).toBe(3)
+    expect(frontmatter.routine_enabled).toBe(false)
+    expect((frontmatter as Record<string, unknown>).target_date).toBe('2025-12-24')
+  })
+
   it('preserves existing target_date when saving already-disabled routine', async () => {
-    const frontmatter: RoutineFrontmatter = {
+    const frontmatter = {
       isRoutine: true,
       routine_type: 'daily',
       routine_interval: 1,
       routine_enabled: false,
       target_date: '2026-01-15',
-    }
+    } as RoutineFrontmatter
     const app = createApp(frontmatter, {
       currentDate: new Date(2025, 11, 24),
     })
@@ -245,10 +342,10 @@ describe('RoutineEditModal legacy frontmatter', () => {
 
     modal.open()
 
-    const overlay = document.body.querySelector('.task-modal-overlay')
+    const overlay = document.body.querySelector('.modal-container')
     expect(overlay).not.toBeNull()
 
-    const saveButton = overlay?.querySelector('.routine-editor__button--primary') as HTMLButtonElement
+    const saveButton = overlay?.querySelector('.modal-button-container .form-button.create') as HTMLButtonElement
     expect(saveButton).toBeTruthy()
 
     saveButton.click()
@@ -262,12 +359,12 @@ describe('RoutineEditModal legacy frontmatter', () => {
   })
 
   it('uses active taskchute view date when multiple taskchute leaves are open', async () => {
-    const frontmatter: RoutineFrontmatter = {
+    const frontmatter = {
       isRoutine: true,
       routine_type: 'daily',
       routine_interval: 1,
       routine_enabled: true,
-    }
+    } as RoutineFrontmatter
     const app = createApp(frontmatter, {
       viewDates: [new Date(2025, 10, 30), new Date(2025, 11, 1)],
       activeLeafIndex: 1,
@@ -276,11 +373,11 @@ describe('RoutineEditModal legacy frontmatter', () => {
 
     modal.open()
 
-    const overlay = document.body.querySelector('.task-modal-overlay')
+    const overlay = document.body.querySelector('.modal-container')
     expect(overlay).not.toBeNull()
 
     const enabledToggle = overlay?.querySelector('.form-group--inline input[type="checkbox"]') as HTMLInputElement
-    const saveButton = overlay?.querySelector('.routine-editor__button--primary') as HTMLButtonElement
+    const saveButton = overlay?.querySelector('.modal-button-container .form-button.create') as HTMLButtonElement
     expect(enabledToggle).toBeTruthy()
     expect(saveButton).toBeTruthy()
 
@@ -290,5 +387,79 @@ describe('RoutineEditModal legacy frontmatter', () => {
 
     expect(frontmatter.routine_enabled).toBe(false)
     expect((frontmatter as Record<string, unknown>).target_date).toBe('2025-12-01')
+  })
+
+  it('shows and saves the Obsidian task link fields for AI routines', async () => {
+    const frontmatter: RoutineFrontmatter = {
+      name: 'AI routine',
+      isRoutine: true,
+      routine_type: 'daily',
+      routine_interval: 1,
+      routine_enabled: true,
+      ai_task: true,
+      obsidian_sync: {
+        enabled: true,
+        taskTitle: 'CEO review',
+        matchType: 'exact',
+      },
+    }
+    const app = createApp(frontmatter, {
+      taskTitles: ['CEO review', 'Weekly review'],
+    })
+    const modal = new RoutineEditModal(app, createPlugin(), createFile('TASKS/AI CEO.md'))
+
+    modal.open()
+
+    const overlay = document.body.querySelector('.modal-container')
+    const section = overlay?.querySelector('.obsidian-task-link-fields')
+    const enabled = section?.querySelector<HTMLInputElement>(
+      '.obsidian-task-link-enabled',
+    )
+    const title = section?.querySelector<HTMLInputElement>(
+      '.obsidian-task-link-title',
+    )
+    const contains = section?.querySelector<HTMLInputElement>(
+      '.obsidian-task-link-match-option input[value="contains"]',
+    )
+    expect(section).not.toBeNull()
+    expect(enabled?.checked).toBe(true)
+    expect(title?.value).toBe('CEO review')
+
+    if (!enabled || !title || !contains) throw new Error('link fields missing')
+    title.value = 'Weekly review'
+    title.dispatchEvent(new Event('input', { bubbles: true }))
+    contains.checked = true
+    contains.dispatchEvent(new Event('change', { bubbles: true }))
+
+    const saveButton = overlay?.querySelector(
+      '.modal-button-container .form-button.create',
+    ) as HTMLButtonElement
+    saveButton.click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(frontmatter.obsidian_sync).toEqual({
+      enabled: true,
+      taskTitle: 'Weekly review',
+      matchType: 'contains',
+    })
+  })
+
+  it('does not show Obsidian task link fields for human routines', () => {
+    const frontmatter: RoutineFrontmatter = {
+      name: 'Human routine',
+      isRoutine: true,
+      routine_type: 'daily',
+      routine_interval: 1,
+      routine_enabled: true,
+    }
+    const app = createApp(frontmatter)
+    const modal = new RoutineEditModal(app, createPlugin(), createFile('TASKS/Human.md'))
+
+    modal.open()
+
+    expect(
+      document.body.querySelector('.obsidian-task-link-fields'),
+    ).toBeNull()
+    modal.close()
   })
 })

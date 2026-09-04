@@ -7,6 +7,7 @@
 
 import { App, Modal } from 'obsidian';
 import { t } from '../../../i18n';
+import { createModalFooter } from '../../../ui/components/modalFooter';
 
 export interface ReminderSettingsModalOptions {
   /** Current reminder time in HH:mm format, or undefined if not set */
@@ -20,50 +21,6 @@ export interface ReminderSettingsModalOptions {
   /** Callback when user clears the reminder */
   onClear: () => void;
 }
-
-type CreateElOptions = {
-  cls?: string | string[];
-  text?: string;
-  type?: string;
-  value?: string;
-  attr?: Record<string, string>;
-};
-
-const createElCompat = <K extends keyof HTMLElementTagNameMap>(
-  parent: HTMLElement,
-  tag: K,
-  options?: CreateElOptions
-): HTMLElementTagNameMap[K] => {
-  const maybeCreateEl = (
-    parent as HTMLElement & {
-      createEl?: (tagName: string, options?: Record<string, unknown>) => HTMLElement;
-    }
-  ).createEl;
-  if (typeof maybeCreateEl === 'function') {
-    return maybeCreateEl.call(parent, tag, options as Record<string, unknown>) as HTMLElementTagNameMap[K];
-  }
-  const element = document.createElement(tag);
-  if (options?.cls) {
-    const classes = Array.isArray(options.cls) ? options.cls : [options.cls];
-    element.classList.add(...classes);
-  }
-  if (options?.text !== undefined) {
-    element.textContent = options.text;
-  }
-  if (options?.type !== undefined && 'type' in element) {
-    (element as HTMLInputElement | HTMLButtonElement).type = options.type;
-  }
-  if (options?.value !== undefined && 'value' in element) {
-    (element as HTMLInputElement).value = options.value;
-  }
-  if (options?.attr) {
-    Object.entries(options.attr).forEach(([key, value]) => {
-      element.setAttribute(key, value);
-    });
-  }
-  parent.appendChild(element);
-  return element;
-};
 
 /**
  * Calculate default reminder time (X minutes before scheduled time).
@@ -112,101 +69,66 @@ export class ReminderSettingsModal extends Modal {
   }
 
   onOpen(): void {
-    const { contentEl, modalEl } = this;
+    const { contentEl } = this;
+    contentEl.empty();
+    this.modalEl.addClass('taskchute-modal', 'taskchute-modal--no-close', 'taskchute-reminder-settings-modal');
+    this.setTitle(t('reminder.modal.title', 'Reminder settings'));
 
-    // Clear existing content
-    if (typeof (contentEl as HTMLElement & { empty?: () => void }).empty === 'function') {
-      (contentEl as HTMLElement & { empty?: () => void }).empty();
-    } else {
-      while (contentEl.firstChild) {
-        contentEl.removeChild(contentEl.firstChild);
-      }
-    }
+    const initialValue =
+      this.currentTime || calculateDefaultReminderTime(this.scheduledTime, this.defaultMinutesBefore);
 
-    modalEl?.classList.add('taskchute-reminder-settings-modal');
-
-    // Header
-    const header = createElCompat(contentEl, 'div', { cls: 'reminder-settings-header' });
-    createElCompat(header, 'h3', { text: t('reminder.modal.title', 'Reminder settings') });
-
-    // Input section
-    const inputSection = createElCompat(contentEl, 'div', { cls: 'reminder-settings-input-section' });
-    createElCompat(inputSection, 'label', {
-      text: t('reminder.modal.description', 'Set the time to receive a reminder'),
-      attr: { for: 'reminder-time-input' },
+    // Laid out like the scheduled-time dialog: the label sits above a
+    // full-width field rather than in a `Setting` row, which would squeeze the
+    // time picker into the right-hand control slot.
+    const form = contentEl.createEl('form', { cls: 'task-form' });
+    const group = form.createDiv({ cls: 'form-group' });
+    group.createEl('label', {
+      cls: 'form-label',
+      text: t('reminder.modal.description', 'Reminder time:'),
     });
-
-    const inputContainer = createElCompat(inputSection, 'div', { cls: 'reminder-input-container' });
-
-    // Determine initial value
-    const initialValue = this.currentTime || calculateDefaultReminderTime(this.scheduledTime, this.defaultMinutesBefore);
-
-    this.inputEl = createElCompat(inputContainer, 'input', {
+    this.inputEl = group.createEl('input', {
       type: 'time',
+      cls: 'form-input',
       value: initialValue,
-      attr: {
-        id: 'reminder-time-input',
-      },
+    });
+    this.inputEl.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+      }
     });
 
-    // Show scheduled time info if available
     if (this.scheduledTime) {
-      createElCompat(inputSection, 'p', {
-        cls: 'reminder-scheduled-info',
+      contentEl.createEl('p', {
+        cls: 'modal-description',
         text: t('reminder.modal.scheduledInfo', 'Scheduled start: {time}', {
           time: this.scheduledTime,
         }),
       });
     }
 
-    // Buttons
-    const buttonGroup = createElCompat(contentEl, 'div', { cls: 'reminder-settings-buttons' });
+    createModalFooter(contentEl, [
+      // Clearing is only on offer once a reminder exists to clear.
+      ...(this.currentTime
+        ? [
+            {
+              text: t('reminder.modal.clear', 'Clear'),
+              role: 'danger' as const,
+              onClick: () => {
+                this.onClearCallback();
+                this.close();
+              },
+            },
+          ]
+        : []),
+      { text: t('common.cancel', 'Cancel'), role: 'cancel', onClick: () => this.close() },
+      { text: t('reminder.modal.save', 'Save'), role: 'primary', onClick: () => this.handleSave() },
+    ]);
 
-    // Clear button (only if reminder is currently set)
-    if (this.currentTime) {
-      const clearButton = createElCompat(buttonGroup, 'button', {
-        type: 'button',
-        cls: ['form-button', 'danger'],
-        text: t('reminder.modal.clear', 'Clear'),
-      });
-      clearButton.addEventListener('click', () => {
-        this.onClearCallback();
-        this.close();
-      });
-    }
-
-    // Cancel button
-    const cancelButton = createElCompat(buttonGroup, 'button', {
-      type: 'button',
-      cls: ['form-button', 'cancel'],
-      text: t('common.cancel', 'Cancel'),
-    });
-    cancelButton.addEventListener('click', () => {
-      this.close();
-    });
-
-    // Save button
-    const saveButton = createElCompat(buttonGroup, 'button', {
-      type: 'button',
-      cls: ['form-button', 'create'],
-      text: t('reminder.modal.save', 'Save'),
-    });
-    saveButton.addEventListener('click', () => {
-      this.handleSave();
-    });
+    this.inputEl?.focus();
   }
 
   onClose(): void {
-    // Clear content
-    if (typeof (this.contentEl as HTMLElement & { empty?: () => void }).empty === 'function') {
-      (this.contentEl as HTMLElement & { empty?: () => void }).empty();
-    } else {
-      while (this.contentEl.firstChild) {
-        this.contentEl.removeChild(this.contentEl.firstChild);
-      }
-    }
-
-    this.modalEl?.classList.remove('taskchute-reminder-settings-modal');
+    this.contentEl.empty();
     this.inputEl = null;
   }
 

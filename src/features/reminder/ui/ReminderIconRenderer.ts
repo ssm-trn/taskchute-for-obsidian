@@ -1,3 +1,4 @@
+import 'obsidian'
 /**
  * ReminderIconRenderer - Renders reminder icon in task row
  *
@@ -59,12 +60,11 @@ export class ReminderIconRenderer {
 
   /**
    * Build tooltip text showing reminder time.
-   * Shows "HH:mm にリマインダー" format.
    */
   private buildTooltipText(reminderTime: string): string {
     return this.options.tv(
       'tooltips.reminderAtTime',
-      `${reminderTime} にリマインダー`,
+      "Reminder at {time}",
       { time: reminderTime }
     );
   }
@@ -77,19 +77,16 @@ export class ReminderIconRenderer {
     tag: string,
     options?: { cls?: string; text?: string; attr?: Record<string, string> }
   ): HTMLElement {
-    const maybeCreateEl = (
-      parent as HTMLElement & {
-        createEl?: (tagName: string, options?: Record<string, unknown>) => HTMLElement;
-      }
-    ).createEl;
+    const host = parent as HTMLElement & {
+      createEl?: (tagName: string, options?: Record<string, unknown>) => HTMLElement;
+    };
 
-    if (typeof maybeCreateEl === 'function') {
-      const result: HTMLElement = maybeCreateEl.call(parent, tag, options as Record<string, unknown> | undefined) as HTMLElement;
-      return result;
+    if (typeof host.createEl === 'function') {
+      return host.createEl(tag, options);
     }
 
     // Fallback for non-Obsidian environments
-    const el = document.createElement(tag);
+    const el = createEl(tag as keyof HTMLElementTagNameMap);
     if (options?.cls) {
       const classes = options.cls.split(' ').filter(c => c.length > 0);
       if (classes.length > 0) {
@@ -116,19 +113,15 @@ export class ReminderIconRenderer {
     tag: string,
     options?: { cls?: string; attr?: Record<string, string> }
   ): SVGElement {
-    const maybeCreateSvg = (
-      parent as (HTMLElement | SVGElement) & {
-        createSvg?: (tagName: string, options?: Record<string, unknown>) => SVGElement;
-      }
-    ).createSvg;
-
-    if (typeof maybeCreateSvg === 'function') {
-      const result: SVGElement = maybeCreateSvg.call(parent, tag, options as Record<string, unknown> | undefined) as SVGElement;
-      return result;
+    // No cast on `parent`: Obsidian augments both HTMLElement and SVGElement
+    // with createSvg, so one would not change the type. The tag is narrowed
+    // instead, exactly as the fallback below does.
+    if (typeof parent.createSvg === 'function') {
+      return parent.createSvg(tag as keyof SVGElementTagNameMap, options);
     }
 
     // Fallback for non-Obsidian environments
-    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    const el = createSvg(tag as keyof SVGElementTagNameMap);
     if (options?.cls) {
       el.setAttribute('class', options.cls);
     }

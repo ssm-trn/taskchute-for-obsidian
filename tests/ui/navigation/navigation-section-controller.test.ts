@@ -3,6 +3,7 @@ import RoutineManagerModal from '../../../src/features/routine/modals/RoutineMan
 import { ReviewService } from '../../../src/features/review/services/ReviewService'
 import { LogView } from '../../../src/features/log/views/LogView'
 import NavigationSettingsController from '../../../src/ui/navigation/NavigationSettingsController'
+import RecipeManagerModal from '../../../src/features/recipe/modals/RecipeManagerModal'
 import { Notice, TFile, WorkspaceLeaf } from 'obsidian'
 
 jest.mock('obsidian', () => {
@@ -16,6 +17,7 @@ jest.mock('obsidian', () => {
 type CreateEl = (tag: string, options?: Record<string, unknown>) => HTMLElement
 
 jest.mock('../../../src/features/routine/modals/RoutineManagerModal')
+jest.mock('../../../src/features/recipe/modals/RecipeManagerModal')
 jest.mock('../../../src/features/review/services/ReviewService', () => {
   const ensureReviewFile = jest.fn().mockResolvedValue({ path: 'REVIEWS/2025-10-09.md' })
   const openInSplit = jest.fn().mockResolvedValue(undefined)
@@ -72,13 +74,14 @@ function ensurePrototypeAugmentations(): void {
 }
 
 const MockedRoutineManagerModal = RoutineManagerModal as jest.MockedClass<typeof RoutineManagerModal>
+const MockedRecipeManagerModal = RecipeManagerModal as jest.MockedClass<typeof RecipeManagerModal>
 const MockedReviewService = ReviewService as jest.MockedClass<typeof ReviewService>
 const MockedLogView = LogView as jest.MockedClass<typeof LogView>
 const MockedSettingsController = NavigationSettingsController as jest.MockedClass<typeof NavigationSettingsController>
 const NoticeMock = Notice as unknown as jest.Mock
 
 describe('NavigationSectionController', () => {
-  function createHost(): NavigationSectionHost & {
+  function createHost(options: { recipeFeatureEnabled?: boolean } = {}): NavigationSectionHost & {
     closeNavigation: jest.Mock
     openNavigation: jest.Mock
     reloadTasksAndRestore: jest.Mock
@@ -118,6 +121,15 @@ describe('NavigationSectionController', () => {
       vaultFiles.push(file)
       return file
     }
+    const getVaultItem = jest.fn((path: string) => {
+      if (path === 'TASKS' || path === 'PROJECTS') {
+        return {
+          path,
+          children: vaultFiles.filter((file) => file.path.startsWith(`${path}/`)),
+        }
+      }
+      return vaultFiles.find((file) => file.path === path) ?? null
+    })
 
     const host: NavigationSectionHost & {
       closeNavigation: jest.Mock
@@ -134,7 +146,7 @@ describe('NavigationSectionController', () => {
         },
         vault: {
           getMarkdownFiles: jest.fn(() => vaultFiles),
-          getAbstractFileByPath: jest.fn(() => null),
+          getAbstractFileByPath: getVaultItem,
         },
         metadataCache,
         fileManager: {
@@ -144,7 +156,7 @@ describe('NavigationSectionController', () => {
           trashFile: jest.fn(),
         },
         workspace,
-      },
+      } as unknown as NavigationSectionHost['app'],
       plugin: {
         manifest: { id: 'taskchute-plus' },
         pathManager: {
@@ -158,7 +170,7 @@ describe('NavigationSectionController', () => {
         },
         app: {
           vault: {
-            getAbstractFileByPath: jest.fn(() => null),
+            getAbstractFileByPath: getVaultItem,
           },
           fileManager: {
             trashFile: jest.fn(),
@@ -181,6 +193,7 @@ describe('NavigationSectionController', () => {
           logDataPath: 'LOGS',
           reviewDataPath: 'REVIEWS',
           useOrderBasedSort: true,
+          recipeFeatureEnabled: options.recipeFeatureEnabled ?? true,
         },
         saveSettings: jest.fn(),
       } as unknown as NavigationSectionHost['plugin'],
@@ -233,9 +246,10 @@ describe('NavigationSectionController', () => {
     const [pluginArg, containerArg] = MockedLogView.mock.calls[0]
     expect(pluginArg).toBe(host.plugin)
     expect(containerArg).toBeInstanceOf(HTMLElement)
-    expect((containerArg).classList.contains('taskchute-log-modal-content')).toBe(true)
+    // The log now renders into a standard modal's content element.
+    expect((containerArg).classList.contains('modal-content')).toBe(true)
     expect(host.closeNavigation).toHaveBeenCalled()
-    expect(document.querySelector('.taskchute-log-modal-overlay')).not.toBeNull()
+    expect(document.querySelector('.taskchute-log-modal')).not.toBeNull()
   })
 
   test('handleNavigationItemClick opens project board view', async () => {
@@ -249,7 +263,8 @@ describe('NavigationSectionController', () => {
 
     expect(host.app.workspace.getLeavesOfType).toHaveBeenCalledWith('taskchute-project-board')
     expect(host.app.workspace.getLeaf).toHaveBeenCalledWith(true)
-    const leaf = host.app.workspace.getLeaf.mock.results[0]?.value as { setViewState: jest.Mock }
+    const getLeafMock = host.app.workspace.getLeaf as unknown as jest.Mock
+    const leaf = getLeafMock.mock.results[0]?.value as { setViewState: jest.Mock }
     expect(leaf.setViewState).toHaveBeenCalledWith({ type: 'taskchute-project-board', active: true })
     expect(host.closeNavigation).toHaveBeenCalled()
   })
@@ -300,6 +315,42 @@ describe('NavigationSectionController', () => {
     const settingsInstance = MockedSettingsController.mock.results.at(-1)?.value
       ?? MockedSettingsController.mock.instances.at(-1)
     expect(settingsInstance?.openSettings).toHaveBeenCalledTimes(1)
+    expect(host.closeNavigation).toHaveBeenCalled()
+  })
+
+  test('handleNavigationItemClick opens recipe manager', async () => {
+    const host = createHost()
+    const open = jest.fn()
+    MockedRecipeManagerModal.mockImplementationOnce(() => ({ open }) as unknown as RecipeManagerModal)
+    const controller = new NavigationSectionController(host, {
+      closeNavigation: host.closeNavigation,
+      openNavigation: host.openNavigation,
+    })
+
+    await controller.handleNavigationItemClick('recipes')
+
+    expect(MockedRecipeManagerModal).toHaveBeenCalledWith(
+      host.app,
+      host.plugin,
+      expect.objectContaining({ onRecipesChanged: expect.any(Function) }),
+    )
+    const options = MockedRecipeManagerModal.mock.calls[0]?.[2]
+    await options?.onRecipesChanged?.()
+    expect(host.reloadTasksAndRestore).toHaveBeenCalledWith({ runBoundaryCheck: true })
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(host.closeNavigation).toHaveBeenCalled()
+  })
+
+  test('handleNavigationItemClick ignores recipe manager when recipe feature is disabled', async () => {
+    const host = createHost({ recipeFeatureEnabled: false })
+    const controller = new NavigationSectionController(host, {
+      closeNavigation: host.closeNavigation,
+      openNavigation: host.openNavigation,
+    })
+
+    await controller.handleNavigationItemClick('recipes')
+
+    expect(MockedRecipeManagerModal).not.toHaveBeenCalled()
     expect(host.closeNavigation).toHaveBeenCalled()
   })
 

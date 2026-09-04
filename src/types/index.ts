@@ -1,6 +1,8 @@
 import type { Command, Plugin } from "obsidian"
 import { TFile } from "obsidian"
 import type { PathService } from "../services/PathService"
+import type { AiTaskManager } from "../features/ai-task/services/AiTaskManager"
+import type { LicenseManager } from "../features/license/services/LicenseManager"
 
 // Re-export new typed fields
 export * from "./TaskFields"
@@ -36,6 +38,8 @@ export interface TaskChuteSettings {
 
   // UI/Features
   aiRobotButtonEnabled?: boolean // default false; show robot button if true
+  recipeFeatureEnabled?: boolean // default false; show recipe UI entry points if true
+  showTaskCreationAdvancedSettings?: boolean // default false; show advanced controls in task creation modal
   // Field migration settings
   preferNewFieldFormat?: boolean // Use scheduled_time for new tasks
   autoMigrateOnLoad?: boolean // Auto-migrate old fields when loading
@@ -55,6 +59,20 @@ export interface TaskChuteSettings {
 
   // Section customization (undefined = default boundaries [0:00, 8:00, 12:00, 16:00])
   customSections?: SectionBoundary[]
+
+  // Collapsible time slots (click header to collapse/expand)
+  collapsibleTimeSlots?: boolean
+
+  // AI Task (manual CLI runs; desktop only)
+  aiTaskEnabled?: boolean // default false; enables the AI Task feature
+  aiTaskRunMode?: 'terminal' | 'headless' // default terminal; win32 uses conversation/headless
+  aiTaskClaudePath?: string // advanced fallback only (empty = cross-platform auto detect)
+  aiTaskCodexPath?: string // advanced fallback only (empty = cross-platform auto detect)
+  aiTaskLogRetentionDays?: number // default 30; run log notes older than this are pruned
+
+  // License. The activation code lives here so a synced vault carries the
+  // entitlement; the device-bound token stays in device-local storage.
+  licenseCode?: string
 }
 
 export interface GoogleCalendarSettings {
@@ -66,13 +84,30 @@ export interface GoogleCalendarSettings {
 export const VIEW_TYPE_TASKCHUTE = "taskchute-view" as const
 export const VIEW_TYPE_PROJECT_BOARD = "taskchute-project-board" as const
 
-export type TaskChutePlugin = Plugin & TaskChutePluginAugment
+/**
+ * Obsidian 1.13 added `settings?: unknown` to Plugin and tells subclasses to
+ * declare a concrete type for it, which is what TaskChutePluginAugment does.
+ * Intersecting instead of replacing would leave both declarations visible, and
+ * every read of `.settings` would resolve to the 1.13 base member — which
+ * obsidianmd/no-unsupported-api then reports against minAppVersion.
+ */
+export type TaskChutePlugin = Omit<Plugin, "settings"> & TaskChutePluginAugment
 
 type TaskChutePluginAugment = {
   settings: TaskChuteSettings
   pathManager: PathManagerLike
   routineAliasService: RoutineAliasServiceLike
   dayStateService: DayStateServiceAPI
+  /** Present only when the AI task feature is enabled on desktop */
+  aiTaskManager?: AiTaskManager
+  /** Entitlement state. Always created; gates the AI task feature. */
+  licenseManager?: LicenseManager
+  /** False as soon as plugin unload begins; fences async settings callbacks. */
+  aiTaskLifecycleActive?: boolean
+  /** Changes on every load/unload transition to reject stale callbacks. */
+  aiTaskLifecycleGeneration?: number
+  /** Ownership token for the renderer-local AI runtime lease. */
+  aiTaskRuntimeLeaseGeneration?: number
   saveSettings(): Promise<void>
   showSettingsModal(): void
   addRibbonIcon(
@@ -92,6 +127,8 @@ export type TaskChutePluginLike = Pick<
   | "pathManager"
   | "routineAliasService"
   | "dayStateService"
+  | "aiTaskManager"
+  | "licenseManager"
   | "saveSettings"
   | "_log"
   | "_notify"
@@ -115,6 +152,7 @@ export interface TaskData {
   project?: string
   projectPath?: string
   projectTitle?: string
+  recipePath?: string
   isRoutine?: boolean
   createdMillis?: number
   routine_type?: "daily" | "weekly" | "monthly" | "monthly_date" | "weekdays" | "weekends"
@@ -153,7 +191,7 @@ export interface TaskInstance {
   // Optional: record keeping and display helpers
   executedTitle?: string
   originalSlotKey?: string
-  order?: number // For order-based sorting
+  order?: number | null // For order-based sorting; null marks "not yet ordered"
   positionInSlot?: number // Deprecated - kept for backward compatibility
   startTime?: Date
   stopTime?: Date
@@ -165,6 +203,8 @@ export interface TaskInstance {
   energyLevel?: number
   date?: string
   projectName?: string
+  /** True when this instance comes from dayState.duplicatedInstances. */
+  isDuplicate?: boolean
 }
 
 export interface DeletedInstance {
@@ -195,12 +235,34 @@ export interface DuplicatedInstance {
   timestamp?: number
   createdMillis?: number
   originalTaskId?: string
+  /** Per-duplicate scheduled time override. null explicitly clears inherited scheduled_time. */
+  scheduledTime?: string | null
+  /** Per-duplicate reminder override. null explicitly clears inherited reminder_time. */
+  reminderTime?: string | null
   /** Timestamp when the duplicate was removed. If restoredAt > createdMillis, duplicate is removed. */
   restoredAt?: number
 }
 
 export interface SlotOverrideEntry {
   slotKey: string
+  updatedAt: number
+}
+
+export interface RecipeProgressEntry {
+  recipePath: string
+  checkedStepIds: string[]
+  /** Last write affecting procedure checks or their display order. */
+  stepsUpdatedAt?: number
+  /** Per-day, per-task display order for recipe steps. Source recipe order is unchanged. */
+  stepOrder?: string[]
+  completedAtByStepId?: Record<string, string>
+  /** Checked quality criteria are tracked separately from procedure steps. */
+  checkedQualityCheckIds?: string[]
+  /** Last write affecting quality checks or their display order. */
+  qualityChecksUpdatedAt?: number
+  /** Per-day, per-task display order for quality criteria. */
+  qualityCheckOrder?: string[]
+  completedAtByQualityCheckId?: Record<string, string>
   updatedAt: number
 }
 
@@ -219,6 +281,8 @@ export interface DayState {
   orders: Record<string, number>
   /** Metadata for orders with per-key update timestamps for conflict resolution */
   ordersMeta?: Record<string, { order: number; updatedAt: number }>
+  /** Per-day recipe execution progress, keyed by instanceId::recipePath */
+  recipeProgress?: Record<string, RecipeProgressEntry>
 }
 
 export interface MonthlyDayStateFile {
@@ -239,13 +303,23 @@ export type PathManagerLike = Pick<
   | "getLogYearPath"
   | "ensureYearFolder"
   | "validatePath"
->
+> & {
+  getRecipeFolderPath?: () => string
+  // Optional so lightweight test stubs keep compiling; the real PathService
+  // implements both and createAiTaskManager checks for them at runtime.
+  getAiLogsPath?: () => string
+  getAiLogsMonthPath?: (yearMonth: string) => string
+}
 
 export interface DayStateServiceAPI {
   loadDay(date: Date): Promise<DayState>
   saveDay(date: Date, state: DayState): Promise<void>
+  updateDay?(
+    date: Date,
+    mutator: (state: DayState) => DayState | void,
+  ): Promise<DayState>
   mergeDayState(date: Date, partial: Partial<DayState>): Promise<void>
-  clearCache(): Promise<void>
+  clearCache(): void | Promise<void>
   clearCacheForDate?(dateKey: string): void | Promise<void>
   getDateFromKey(dateKey: string): Date
   renameTaskPath(oldPath: string, newPath: string): Promise<void>
@@ -329,7 +403,7 @@ export interface HeatmapDayDetail {
 }
 
 export interface NavigationState {
-  selectedSection: "routine" | "review" | "log" | "settings" | null
+  selectedSection: "routine" | "recipes" | "review" | "log" | "settings" | null
   isOpen: boolean
 }
 
@@ -348,12 +422,13 @@ export interface AutocompleteInstance {
 
 // Phase 3: Use properly typed frontmatter
 // Import from TaskFields module
-import type { TaskFrontmatter, RoutineType, RoutineWeek, RoutineMonthday } from "./TaskFields"
+import type { TaskFrontmatter, RoutineType, RoutineMonthday } from "./TaskFields"
 
 export interface RoutineFrontmatter extends TaskFrontmatter {
   // Legacy compatibility - keep the original shape but extend from TaskFrontmatter
   weekday?: number
-  monthly_week?: RoutineWeek
+  /** Legacy field: 0-based week index (0..4) or 'last' */
+  monthly_week?: number | 'last'
   monthly_weekday?: number
 }
 
@@ -393,17 +468,19 @@ export interface ReminderManagerLike {
    * @param newReminderTime The new reminder time in HH:mm format, or null to clear
    * @param taskName Optional task name for creating new schedules
    * @param scheduledTime Optional scheduled time for creating new schedules
+   * @param instanceId Optional display instance id for duplicate task rows
    */
   onTaskReminderTimeChanged(
     taskPath: string,
     newReminderTime: string | null,
     taskName?: string,
-    scheduledTime?: string
+    scheduledTime?: string,
+    instanceId?: string
   ): void
 
   /**
    * Called when a task is completed.
    * Removes the reminder schedule for the task.
    */
-  onTaskComplete(taskPath: string): void
+  onTaskComplete(taskPath: string, instanceId?: string): void
 }

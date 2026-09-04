@@ -1,5 +1,25 @@
 import { App, Modal } from 'obsidian'
 import type { BackupEntry, BackupPreview } from '../services/BackupRestoreService'
+import { getCurrentLocale } from '../../../i18n'
+import { applyIcon } from '../../../ui/icons'
+import { createModalFooter } from '../../../ui/components/modalFooter'
+
+const JA_WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土']
+const EN_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const EN_MONTHS = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+]
 
 export interface BackupRestoreModalCallbacks {
   onRestore: (monthKey: string, backupPath: string) => Promise<void>
@@ -11,20 +31,21 @@ export class BackupRestoreModal extends Modal {
   private selectedEntry: BackupEntry | null = null
   private restoreButton: HTMLButtonElement | null = null
   private listContainer: HTMLElement | null = null
+  private messageEl: HTMLElement | null = null
 
   constructor(
     app: App,
     private readonly backups: Map<string, BackupEntry[]>,
-    private readonly callbacks: BackupRestoreModalCallbacks
+    private readonly callbacks: BackupRestoreModalCallbacks,
+    private readonly tv: (key: string, fallback: string, vars?: Record<string, string | number>) => string = (_k, fb) => fb
   ) {
     super(app)
   }
 
   onOpen(): void {
-    this.modalEl.addClass('backup-restore-modal')
+    this.modalEl.addClass('taskchute-modal', 'taskchute-modal--no-close', 'backup-restore-modal')
     this.contentEl.empty()
 
-    // Header with title and action buttons
     this.renderHeader()
 
     if (this.backups.size === 0) {
@@ -32,6 +53,10 @@ export class BackupRestoreModal extends Modal {
     } else {
       this.renderContent()
     }
+
+    // The buttons close the dialog and act on the list above them, so they sit
+    // at the bottom like every other dialog rather than beside the title.
+    this.renderFooter()
   }
 
   onClose(): void {
@@ -39,46 +64,69 @@ export class BackupRestoreModal extends Modal {
   }
 
   private renderHeader(): void {
-    const header = this.contentEl.createEl('div', { cls: 'backup-restore-header' })
+    const header = this.contentEl.createDiv( { cls: 'backup-restore-header' })
 
-    header.createEl('h2', { text: 'ログデータの復元', cls: 'backup-restore-title' })
+    header.createEl('h2', { text: this.tv('title', 'Restore log data'), cls: 'backup-restore-title' })
+  }
 
-    const actions = header.createEl('div', { cls: 'backup-restore-actions' })
+  private renderFooter(): void {
+    const footer = this.contentEl.createDiv( { cls: 'backup-restore-footer' })
 
-    // Cancel button
-    const cancelButton = actions.createEl('button', {
-      text: 'キャンセル',
-      cls: 'backup-cancel-button',
-    })
-    cancelButton.addEventListener('click', () => {
-      this.close()
+    this.messageEl = footer.createDiv( {
+      cls: 'backup-restore-message',
+      attr: { role: 'alert', 'aria-live': 'polite' },
     })
 
-    // Restore button
-    this.restoreButton = actions.createEl('button', {
-      text: 'このバージョンを復元',
-      cls: 'backup-restore-button',
-    })
-    this.restoreButton.disabled = true
-    this.restoreButton.addEventListener('click', () => {
-      void this.showConfirmation()
-    })
+    createModalFooter(footer, [
+      {
+        text: this.tv('cancel', 'Cancel'),
+        role: 'cancel',
+        cls: 'backup-cancel-button',
+        onClick: () => {
+          this.close()
+        },
+      },
+      // Restoring without a selection used to be blocked by a disabled button,
+      // which said nothing about what was missing. It stays clickable and
+      // answers instead.
+      {
+        text: this.tv('restoreVersion', 'Restore this version'),
+        role: 'primary',
+        cls: 'backup-restore-button',
+        ref: (button) => {
+          this.restoreButton = button
+        },
+        onClick: () => {
+          if (!this.selectedEntry) {
+            this.setMessage(this.tv('selectVersion', 'Select the version you want to restore.'))
+            return
+          }
+          void this.showConfirmation()
+        },
+      },
+    ])
+  }
+
+  private setMessage(message: string): void {
+    if (!this.messageEl) return
+    this.messageEl.textContent = message
+    this.messageEl.classList.toggle('is-visible', message.length > 0)
   }
 
   private renderEmptyState(): void {
-    const emptyState = this.contentEl.createEl('div', { cls: 'backup-empty-state' })
-    emptyState.createEl('p', { text: 'バックアップが見つかりませんでした。' })
+    const emptyState = this.contentEl.createDiv( { cls: 'backup-empty-state' })
+    emptyState.createEl('p', { text: this.tv('emptyMessage', 'No backups found.') })
     emptyState.createEl('p', {
-      text: 'バックアップは設定で指定した間隔で自動的に作成されます。',
+      text: this.tv('emptyHint', 'Backups are created automatically at the interval specified in settings.'),
       cls: 'backup-empty-hint',
     })
   }
 
   private renderContent(): void {
-    const content = this.contentEl.createEl('div', { cls: 'backup-restore-content' })
+    const content = this.contentEl.createDiv( { cls: 'backup-restore-content' })
 
     // Left panel: backup list
-    this.listContainer = content.createEl('div', { cls: 'backup-list-panel' })
+    this.listContainer = content.createDiv( { cls: 'backup-list-panel' })
     this.renderBackupList()
   }
 
@@ -98,17 +146,17 @@ export class BackupRestoreModal extends Modal {
   }
 
   private renderBackupEntry(container: HTMLElement, entry: BackupEntry): void {
-    const entryEl = container.createEl('div', { cls: 'backup-entry' })
+    const entryEl = container.createDiv( { cls: 'backup-entry' })
 
     // Main info container
-    const infoEl = entryEl.createEl('div', { cls: 'backup-entry-info' })
+    const infoEl = entryEl.createDiv( { cls: 'backup-entry-info' })
 
     // Date and time as primary label
     const dateLabel = this.formatDateLabel(entry.timestamp)
-    infoEl.createEl('div', { text: dateLabel, cls: 'backup-entry-date' })
+    infoEl.createDiv( { text: dateLabel, cls: 'backup-entry-date' })
 
     // Relative time as secondary label
-    infoEl.createEl('div', { text: entry.label, cls: 'backup-entry-relative' })
+    infoEl.createDiv( { text: entry.label, cls: 'backup-entry-relative' })
 
     // Click handler
     entryEl.addEventListener('click', () => {
@@ -124,11 +172,7 @@ export class BackupRestoreModal extends Modal {
     // Select current
     entryEl.addClass('selected')
     this.selectedEntry = entry
-
-    // Enable restore button
-    if (this.restoreButton) {
-      this.restoreButton.disabled = false
-    }
+    this.setMessage('')
   }
 
   private async showConfirmation(): Promise<void> {
@@ -156,7 +200,8 @@ export class BackupRestoreModal extends Modal {
         entry,
         preview,
         resolve,
-        this.callbacks.getPreview
+        this.callbacks.getPreview,
+        this.tv
       )
       modal.open()
     })
@@ -170,11 +215,15 @@ export class BackupRestoreModal extends Modal {
     const hours = String(date.getHours()).padStart(2, '0')
     const minutes = String(date.getMinutes()).padStart(2, '0')
 
+    if (getCurrentLocale() !== 'ja') {
+      return `${month}/${day}/${year} (${weekday}) ${hours}:${minutes}`
+    }
+
     return `${year}年${month}月${day}日(${weekday}) ${hours}:${minutes}`
   }
 
   private getWeekdayLabel(dayIndex: number): string {
-    const weekdays = ['日', '月', '火', '水', '木', '金', '土']
+    const weekdays = getCurrentLocale() === 'ja' ? JA_WEEKDAYS : EN_WEEKDAYS
     return weekdays[dayIndex] ?? ''
   }
 }
@@ -190,7 +239,8 @@ class BackupConfirmModal extends Modal {
     private readonly entry: BackupEntry,
     initialPreview: BackupPreview,
     private readonly resolve: (confirmed: boolean) => void,
-    private readonly getPreview: (backupPath: string, targetDate?: string) => Promise<BackupPreview>
+    private readonly getPreview: (backupPath: string, targetDate?: string) => Promise<BackupPreview>,
+    private readonly tv: (key: string, fallback: string, vars?: Record<string, string | number>) => string = (_k, fb) => fb
   ) {
     super(app)
     this.currentDate = initialPreview.targetDate
@@ -198,53 +248,54 @@ class BackupConfirmModal extends Modal {
   }
 
   onOpen(): void {
-    this.modalEl.addClass('backup-confirm-modal')
+    this.modalEl.addClass('taskchute-modal', 'taskchute-modal--no-close', 'backup-confirm-modal')
     this.contentEl.empty()
 
     // Header
-    this.contentEl.createEl('h2', { text: '復元の確認', cls: 'backup-confirm-title' })
+    this.contentEl.createEl('h2', { text: this.tv('confirmTitle', 'Confirm restore'), cls: 'backup-confirm-title' })
 
     // Warning message
-    const warningEl = this.contentEl.createEl('div', { cls: 'backup-confirm-warning' })
+    const warningEl = this.contentEl.createDiv( { cls: 'backup-confirm-warning' })
     warningEl.createEl('p', {
-      text: `${this.formatMonthLabel(this.entry.monthKey)}のログデータを以下の時点でのバックアップに置き換えます。`,
+      text: this.tv('confirmWarning', 'Log data for {month} will be replaced with the following backup.', { month: this.formatMonthLabel(this.entry.monthKey) }),
     })
     warningEl.createEl('p', {
-      text: 'この操作は取り消せません。',
+      text: this.tv('confirmCaution', 'This action cannot be undone.'),
       cls: 'backup-confirm-caution',
     })
 
     // Backup info
-    const infoEl = this.contentEl.createEl('div', { cls: 'backup-confirm-info' })
-    infoEl.createEl('div', {
-      text: `バックアップ日時: ${this.formatDateLabel(this.entry.timestamp)}`,
+    const infoEl = this.contentEl.createDiv( { cls: 'backup-confirm-info' })
+    infoEl.createDiv( {
+      text: this.tv('confirmBackupDate', 'Backup date: {date}', { date: this.formatDateLabel(this.entry.timestamp) }),
       cls: 'backup-confirm-date',
     })
 
     // Preview section container
-    this.previewContainer = this.contentEl.createEl('div', { cls: 'backup-preview' })
+    this.previewContainer = this.contentEl.createDiv( { cls: 'backup-preview' })
     this.renderPreview()
 
-    // Buttons
-    const buttonGroup = this.contentEl.createEl('div', { cls: 'backup-confirm-buttons' })
-
-    const cancelButton = buttonGroup.createEl('button', {
-      text: 'キャンセル',
-      cls: 'backup-cancel-button',
-    })
-    cancelButton.addEventListener('click', () => {
-      this.safeResolve(false)
-      this.close()
-    })
-
-    const confirmButton = buttonGroup.createEl('button', {
-      text: '復元する',
-      cls: 'backup-confirm-button',
-    })
-    confirmButton.addEventListener('click', () => {
-      this.safeResolve(true)
-      this.close()
-    })
+    const { footer } = createModalFooter(this.contentEl, [
+      {
+        text: this.tv('confirmCancel', 'Cancel'),
+        role: 'cancel',
+        cls: 'backup-cancel-button',
+        onClick: () => {
+          this.safeResolve(false)
+          this.close()
+        },
+      },
+      {
+        text: this.tv('confirmRestore', 'Restore'),
+        role: 'danger',
+        cls: 'backup-confirm-button',
+        onClick: () => {
+          this.safeResolve(true)
+          this.close()
+        },
+      },
+    ])
+    footer.classList.add('backup-confirm-buttons')
   }
 
   onClose(): void {
@@ -263,54 +314,54 @@ class BackupConfirmModal extends Modal {
     this.previewContainer.empty()
 
     // Header with date navigation
-    const headerEl = this.previewContainer.createEl('div', { cls: 'backup-preview-header' })
+    const headerEl = this.previewContainer.createDiv( { cls: 'backup-preview-header' })
 
     // Left arrow
     const prevButton = headerEl.createEl('button', {
-      text: '←',
       cls: 'backup-preview-nav-button',
-      attr: { 'aria-label': '前日' },
+      attr: { 'aria-label': this.tv('prevDay', 'Previous day') },
     })
+    applyIcon(prevButton, 'chevron-left')
     prevButton.addEventListener('click', () => {
       void this.navigateDate(-1)
     })
 
     // Date title
     headerEl.createEl('h3', {
-      text: `${this.formatDisplayDate(this.currentDate)} の実行記録`,
+      text: this.tv('previewTitle', 'Execution records for {date}', { date: this.formatDisplayDate(this.currentDate) }),
       cls: 'backup-preview-title',
     })
 
     // Right arrow
     const nextButton = headerEl.createEl('button', {
-      text: '→',
       cls: 'backup-preview-nav-button',
-      attr: { 'aria-label': '翌日' },
+      attr: { 'aria-label': this.tv('nextDay', 'Next day') },
     })
+    applyIcon(nextButton, 'chevron-right')
     nextButton.addEventListener('click', () => {
       void this.navigateDate(1)
     })
 
     // Execution records (scrollable)
     if (this.currentPreview.executions.length === 0) {
-      this.previewContainer.createEl('div', {
-        text: '実行記録がありません。',
+      this.previewContainer.createDiv( {
+        text: this.tv('previewEmpty', 'No execution records.'),
         cls: 'backup-preview-empty',
       })
     } else {
-      const listEl = this.previewContainer.createEl('div', { cls: 'backup-preview-task-list' })
+      const listEl = this.previewContainer.createDiv( { cls: 'backup-preview-task-list' })
 
       for (const exec of this.currentPreview.executions) {
-        const taskRow = listEl.createEl('div', { cls: 'backup-preview-task' })
+        const taskRow = listEl.createDiv( { cls: 'backup-preview-task' })
 
         // Time range
-        taskRow.createEl('span', {
+        taskRow.createSpan( {
           text: `${exec.startTime} - ${exec.endTime}`,
           cls: 'backup-preview-time-range',
         })
 
         // Task name
-        taskRow.createEl('span', { text: exec.taskName, cls: 'backup-preview-task-name' })
+        taskRow.createSpan( { text: exec.taskName, cls: 'backup-preview-task-name' })
       }
     }
   }
@@ -340,14 +391,28 @@ class BackupConfirmModal extends Modal {
 
   private formatDisplayDate(dateKey: string): string {
     const [year, month, day] = dateKey.split('-')
-    const date = new Date(parseInt(year, 10), parseInt(month, 10) - 1, parseInt(day, 10))
-    const weekdays = ['日', '月', '火', '水', '木', '金', '土']
+    const numericYear = parseInt(year, 10)
+    const numericMonth = parseInt(month, 10)
+    const numericDay = parseInt(day, 10)
+    const date = new Date(numericYear, numericMonth - 1, numericDay)
+    const weekdays = getCurrentLocale() === 'ja' ? JA_WEEKDAYS : EN_WEEKDAYS
     const weekday = weekdays[date.getDay()] ?? ''
+
+    if (getCurrentLocale() !== 'ja') {
+      return `${numericMonth}/${numericDay} (${weekday})`
+    }
+
     return `${parseInt(month, 10)}月${parseInt(day, 10)}日(${weekday})`
   }
 
   private formatMonthLabel(monthKey: string): string {
     const [year, month] = monthKey.split('-')
+    if (getCurrentLocale() !== 'ja') {
+      const monthIndex = parseInt(month, 10) - 1
+      const monthLabel = EN_MONTHS[monthIndex] ?? month
+      return `${monthLabel} ${year}`
+    }
+
     return `${year}年${parseInt(month, 10)}月`
   }
 
@@ -357,6 +422,10 @@ class BackupConfirmModal extends Modal {
     const day = date.getDate()
     const hours = String(date.getHours()).padStart(2, '0')
     const minutes = String(date.getMinutes()).padStart(2, '0')
+
+    if (getCurrentLocale() !== 'ja') {
+      return `${month}/${day}/${year} ${hours}:${minutes}`
+    }
 
     return `${year}年${month}月${day}日 ${hours}:${minutes}`
   }

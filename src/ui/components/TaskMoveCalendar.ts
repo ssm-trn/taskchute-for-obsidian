@@ -1,5 +1,7 @@
+import 'obsidian'
 import type { LocaleKey } from "../../i18n"
 import { getCurrentLocale, t } from "../../i18n"
+import { applyIcon } from "../icons"
 
 export interface TaskMoveCalendarOptions {
   anchor: HTMLElement
@@ -49,6 +51,7 @@ export class TaskMoveCalendar implements TaskMoveCalendarHandle {
   private currentMonth: Date
   private selectedDate: Date
   private outsideClickHandler?: (event: MouseEvent) => void
+  private outsideClickDocument?: Document
 
   constructor(options: TaskMoveCalendarOptions) {
     this.anchor = options.anchor
@@ -90,12 +93,13 @@ export class TaskMoveCalendar implements TaskMoveCalendarHandle {
       this.close()
     }
 
-    this.container = document.createElement("div")
+    const ownerDocument = this.anchor.ownerDocument ?? activeDocument
+    this.container = createDiv()
     this.container.className = "taskchute-move-calendar"
 
     this.render()
 
-    document.body.appendChild(this.container)
+    ownerDocument.body.appendChild(this.container)
     this.position()
 
     this.outsideClickHandler = (event) => {
@@ -108,19 +112,22 @@ export class TaskMoveCalendar implements TaskMoveCalendarHandle {
         this.close()
       }
     }
+    this.outsideClickDocument = ownerDocument
 
     // Defer registration to avoid immediately closing due to same click
-    setTimeout(() => {
+    window.setTimeout(() => {
       if (this.outsideClickHandler) {
-        document.addEventListener("mousedown", this.outsideClickHandler, true)
+        ownerDocument.addEventListener("mousedown", this.outsideClickHandler, true)
       }
     }, 0)
   }
 
   close(): void {
     if (this.outsideClickHandler) {
-      document.removeEventListener("mousedown", this.outsideClickHandler, true)
+      const listenerDocument = this.outsideClickDocument ?? activeDocument
+      listenerDocument.removeEventListener("mousedown", this.outsideClickHandler, true)
       this.outsideClickHandler = undefined
+      this.outsideClickDocument = undefined
     }
 
     if (this.container?.parentElement) {
@@ -140,7 +147,7 @@ export class TaskMoveCalendar implements TaskMoveCalendarHandle {
       this.container.removeChild(this.container.firstChild)
     }
 
-    const header = this.container.createEl("div", {
+    const header = this.container.createDiv( {
       cls: "taskchute-move-calendar__header",
     })
 
@@ -153,12 +160,12 @@ export class TaskMoveCalendar implements TaskMoveCalendarHandle {
         ),
       },
     })
-    prevBtn.textContent = "‹"
+    applyIcon(prevBtn, 'chevron-left')
     prevBtn.addEventListener("click", () => {
       this.changeMonth(-1)
     })
 
-    header.createEl("div", {
+    header.createDiv( {
       cls: "taskchute-move-calendar__title",
       text: this.monthFormatter.format(this.currentMonth),
     })
@@ -172,16 +179,16 @@ export class TaskMoveCalendar implements TaskMoveCalendarHandle {
         ),
       },
     })
-    nextBtn.textContent = "›"
+    applyIcon(nextBtn, 'chevron-right')
     nextBtn.addEventListener("click", () => {
       this.changeMonth(1)
     })
 
-    const weekdayRow = this.container.createEl("div", {
+    const weekdayRow = this.container.createDiv( {
       cls: "taskchute-move-calendar__weekdays",
     })
     this.weekdayLabels.forEach((day, index) => {
-      const cell = weekdayRow.createEl("div", {
+      const cell = weekdayRow.createDiv( {
         cls: "taskchute-move-calendar__weekday",
         text: day,
       })
@@ -189,7 +196,7 @@ export class TaskMoveCalendar implements TaskMoveCalendarHandle {
       if (index === 6) cell.classList.add("is-saturday")
     })
 
-    const grid = this.container.createEl("div", {
+    const grid = this.container.createDiv( {
       cls: "taskchute-move-calendar__grid",
     })
 
@@ -231,9 +238,12 @@ export class TaskMoveCalendar implements TaskMoveCalendarHandle {
       this.createDayButton(grid, date, true)
     }
 
-    // Next month leading days to fill grid (6 rows * 7 columns = 42 cells)
+    // Next month leading days, enough to finish the last week the month
+    // touches -- a fixed six-row grid would add a whole row of nothing but
+    // greyed-out next-month days whenever the month ends early in a week.
     const totalCells = grid.childElementCount
-    for (let i = totalCells; i < 42; i += 1) {
+    const filledCells = Math.ceil(totalCells / 7) * 7
+    for (let i = totalCells; i < filledCells; i += 1) {
       const date = new Date(
         this.currentMonth.getFullYear(),
         this.currentMonth.getMonth() + 1,
@@ -242,7 +252,7 @@ export class TaskMoveCalendar implements TaskMoveCalendarHandle {
       this.createDayButton(grid, date, false)
     }
 
-    const footer = this.container.createEl("div", {
+    const footer = this.container.createDiv( {
       cls: "taskchute-move-calendar__footer",
     })
 
@@ -310,8 +320,22 @@ export class TaskMoveCalendar implements TaskMoveCalendarHandle {
 
     const rect = this.anchor.getBoundingClientRect()
     const calendarRect = this.container.getBoundingClientRect()
-    const viewportWidth = window.innerWidth
-    const viewportHeight = window.innerHeight
+    const ownerWindow = this.container.ownerDocument.defaultView ?? this.anchor.ownerDocument.defaultView ?? window
+    const viewportWidth = ownerWindow.innerWidth
+    const viewportHeight = ownerWindow.innerHeight
+
+    // On a phone the popover is nearly as wide as the screen (see the
+    // `.is-mobile` width in styles.css), so there is no room left to hang it
+    // off the anchor: clamping it against the edge would just look like a
+    // misaligned sheet. Centre it instead, the way the mobile shell places
+    // every other overlay.
+    if (this.container.ownerDocument.body.classList.contains("is-mobile")) {
+      const centeredLeft = Math.max(0, (viewportWidth - calendarRect.width) / 2)
+      const centeredTop = Math.max(0, (viewportHeight - calendarRect.height) / 2)
+      this.container.style.left = `${Math.round(centeredLeft)}px`
+      this.container.style.top = `${Math.round(centeredTop)}px`
+      return
+    }
 
     let left = rect.left
     let top = rect.bottom + 8

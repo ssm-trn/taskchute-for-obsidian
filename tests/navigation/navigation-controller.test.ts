@@ -1,9 +1,8 @@
 import NavigationController from '../../src/ui/navigation/NavigationController';
-
-type CreateEl = (tag: string, options?: Record<string, unknown>) => HTMLElement;
+import { t } from '../../src/i18n';
 
 type NavigationViewStub = {
-  tv: (key: string, fallback: string) => string;
+  tv: (key: string, fallback: string, vars?: Record<string, string | number>) => string;
   app: {
     setting: {
       open: jest.Mock<void, []>;
@@ -15,10 +14,22 @@ type NavigationViewStub = {
     metadataCache: {
       getFileCache: jest.Mock<unknown, [unknown]>;
     };
+    fileManager: {
+      processFrontMatter: jest.Mock;
+    };
   };
   plugin: {
     manifest: { id: string };
-    pathManager: { getTaskFolderPath: () => string };
+    settings: {
+      recipeFeatureEnabled?: boolean;
+    };
+    app?: unknown;
+    pathManager: {
+      getTaskFolderPath: () => string;
+      getLogDataPath: () => string;
+      getReviewDataPath: () => string;
+      ensureFolderExists: jest.Mock;
+    };
   };
   navigationState: { selectedSection: string | null; isOpen: boolean };
   registerManagedDomEvent: jest.Mock<void, [HTMLElement, string, EventListener]>;
@@ -34,8 +45,7 @@ type NavigationViewStub = {
 
 describe('NavigationController', () => {
   function attachCreateEl(target: HTMLElement): void {
-    const typed = target as HTMLElement & { createEl?: CreateEl };
-    typed.createEl = function (this: HTMLElement, tag: string, options: Record<string, unknown> = {}) {
+    target.createEl = (function (this: HTMLElement, tag: string, options: Record<string, unknown> = {}) {
       const el = document.createElement(tag);
       if (options.cls) {
         el.className = options.cls as string;
@@ -51,10 +61,10 @@ describe('NavigationController', () => {
       attachCreateEl(el);
       this.appendChild(el);
       return el;
-    };
+    }) as unknown as HTMLElement['createEl'];
   }
 
-  function createController() {
+  function createController(recipeFeatureEnabled = false) {
     const registerManagedDomEvent: NavigationViewStub['registerManagedDomEvent'] = jest.fn(
       (target, event, handler) => {
         target.addEventListener(event, handler);
@@ -62,7 +72,9 @@ describe('NavigationController', () => {
     );
 
     const view: NavigationViewStub = {
-      tv: jest.fn((_, fallback) => fallback),
+      tv: jest.fn((key: string, fallback: string, vars?: Record<string, string | number>) =>
+        t(`taskChuteView.${key}`, fallback, vars),
+      ),
       app: {
         setting: {
           open: jest.fn(),
@@ -72,7 +84,7 @@ describe('NavigationController', () => {
           getMarkdownFiles: jest.fn(() => []),
         },
         metadataCache: {
-          getFileCache: jest.fn(() => undefined),
+          getFileCache: jest.fn<unknown, [unknown]>(() => undefined),
         },
         fileManager: {
           processFrontMatter: jest.fn(async (_file, updater) => {
@@ -82,6 +94,9 @@ describe('NavigationController', () => {
       },
       plugin: {
         manifest: { id: 'taskchute-plus' },
+        settings: {
+          recipeFeatureEnabled,
+        },
         app: undefined,
         pathManager: {
           getTaskFolderPath: () => 'TASKS',
@@ -99,8 +114,10 @@ describe('NavigationController', () => {
       leaf: {},
     };
 
-    view.plugin.app = view.app as unknown; // align plugin/app linkage for controllers
-    const controller = new NavigationController(view);
+    view.plugin.app = view.app; // align plugin/app linkage for controllers
+    const controller = new NavigationController(
+      view as unknown as ConstructorParameters<typeof NavigationController>[0],
+    );
     return { controller, view, registerManagedDomEvent };
   }
 
@@ -119,10 +136,42 @@ describe('NavigationController', () => {
     const navItems = container.querySelectorAll('.navigation-nav-item');
     expect(navItems).toHaveLength(5);
     expect(registerManagedDomEvent).toHaveBeenCalledTimes(5);
+    expect(Array.from(navItems).map((item) => item.getAttribute('data-section'))).toEqual([
+      'routine',
+      'review',
+      'log',
+      'projects',
+      'settings',
+    ]);
+    expect(Array.from(container.querySelectorAll('.navigation-nav-label')).map((item) => item.textContent)).toEqual([
+      'Routine',
+      'Review',
+      'Log',
+      'Projects',
+      'Settings',
+    ]);
 
     navItems[0].dispatchEvent(new Event('click'));
     await Promise.resolve();
     expect(clickSpy).toHaveBeenCalledWith('routine');
+  });
+
+  test('createNavigationUI shows recipe item only when recipe feature is enabled', () => {
+    const { controller } = createController(true);
+    const container = document.createElement('div');
+    attachCreateEl(container);
+
+    controller.createNavigationUI(container);
+
+    expect(Array.from(container.querySelectorAll('.navigation-nav-item')).map((item) => item.getAttribute('data-section'))).toEqual([
+      'routine',
+      'review',
+      'log',
+      'recipes',
+      'projects',
+      'settings',
+    ]);
+    expect(Array.from(container.querySelectorAll('.navigation-nav-label')).map((item) => item.textContent)).toContain('Recipes');
   });
 
   test('initializeNavigationEventListeners connects overlay handler', () => {

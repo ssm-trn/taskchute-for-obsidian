@@ -1,16 +1,21 @@
-import { App, Modal, Notice, TFile, WorkspaceLeaf } from 'obsidian';
+import { App, Modal, Notice, TFile, WorkspaceLeaf } from 'obsidian'
+;
 
 import { t } from '../../../i18n';
 
 import {
   RoutineFrontmatter,
+  RoutineMonthday,
   RoutineType,
   RoutineWeek,
   TaskChutePluginLike,
 } from '../../../types';
 import { getScheduledTime } from '../../../utils/fieldMigration';
 import { getToday } from '../../../utils/date';
+import { listFilesInFolder } from '../../../utils/vaultFiles';
 import RoutineEditModal from './RoutineEditModal';
+import { resolveTargetDateOnDisable } from '../utils/RoutineFrontmatterUtils';
+import { createModalFooter } from '../../../ui/components/modalFooter';
 
 interface RoutineRow {
   file: TFile;
@@ -43,6 +48,7 @@ class RoutineConfirmModal extends Modal {
   onOpen(): void {
     const { contentEl } = this;
     contentEl.empty();
+    this.modalEl.addClass('taskchute-modal', 'taskchute-modal--no-close');
     contentEl.addClass('routine-confirm');
 
     contentEl.createEl('h3', {
@@ -50,23 +56,24 @@ class RoutineConfirmModal extends Modal {
     });
     contentEl.createEl('p', { text: this.message });
 
-    const buttonRow = contentEl.createEl('div', { cls: 'routine-confirm__buttons' });
-    const confirmBtn = buttonRow.createEl('button', {
-      text: t('routineManager.confirm.removeButton', 'Remove'),
-      cls: 'routine-confirm__button mod-danger',
-    });
-    const cancelBtn = buttonRow.createEl('button', {
-      text: t('routineManager.confirm.cancelButton', 'Cancel'),
-      cls: 'routine-confirm__button',
-    });
-
-    confirmBtn.addEventListener('click', () => {
-      this.closeWith(true);
-    });
-
-    cancelBtn.addEventListener('click', () => {
-      this.closeWith(false);
-    });
+    createModalFooter(contentEl, [
+      {
+        text: t('routineManager.confirm.cancelButton', 'Cancel'),
+        role: 'cancel',
+        cls: 'routine-confirm__button',
+        onClick: () => {
+          this.closeWith(false);
+        },
+      },
+      {
+        text: t('routineManager.confirm.removeButton', 'Remove'),
+        role: 'danger',
+        cls: ['routine-confirm__button', 'mod-danger'],
+        onClick: () => {
+          this.closeWith(true);
+        },
+      },
+    ]);
   }
 
   onClose(): void {
@@ -117,14 +124,14 @@ export class RoutineManagerModal extends Modal {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass('routine-manager');
-    this.modalEl?.classList.add('routine-manager-modal');
+    this.modalEl?.classList.add('taskchute-modal', 'routine-manager-modal');
 
-    const header = contentEl.createEl('div', { cls: 'routine-manager__header' });
+    const header = contentEl.createDiv( { cls: 'routine-manager__header' });
     header.createEl('h3', {
       text: this.tv('dialog.title', 'Routine manager'),
     });
 
-    const controls = header.createEl('div', { cls: 'routine-manager__controls' });
+    const controls = header.createDiv( { cls: 'routine-manager__controls' });
     this.searchInput = controls.createEl('input', {
       type: 'search',
       attr: {
@@ -133,11 +140,11 @@ export class RoutineManagerModal extends Modal {
     });
     this.searchInput.addEventListener('input', () => this.applyFilters());
 
-    const body = contentEl.createEl('div', { cls: 'routine-manager__body' });
-    const tableWrapper = body.createEl('div', { cls: 'routine-table__wrapper' });
+    const body = contentEl.createDiv( { cls: 'routine-manager__body' });
+    const tableWrapper = body.createDiv( { cls: 'routine-table__wrapper' });
 
-    const table = tableWrapper.createEl('div', { cls: 'routine-table' });
-    const headRow = table.createEl('div', { cls: 'routine-table__row routine-table__row--head' });
+    const table = tableWrapper.createDiv( { cls: 'routine-table' });
+    const headRow = table.createDiv( { cls: 'routine-table__row routine-table__row--head' });
     const headerLabels = [
       this.tv('dialog.columns.title', 'Title'),
       this.tv('dialog.columns.type', 'Type'),
@@ -150,10 +157,10 @@ export class RoutineManagerModal extends Modal {
       this.tv('dialog.columns.enabled', 'Enabled'),
     ];
     headerLabels.forEach((label) => {
-      headRow.createEl('div', { cls: 'routine-table__cell', text: label });
+      headRow.createDiv( { cls: 'routine-table__cell', text: label });
     });
 
-    const actionsHeaderCell = headRow.createEl('div', {
+    const actionsHeaderCell = headRow.createDiv( {
       cls: 'routine-table__cell routine-table__cell--actions routine-table__cell--actions-header',
     });
     actionsHeaderCell.setAttr(
@@ -161,7 +168,7 @@ export class RoutineManagerModal extends Modal {
       this.tv('dialog.columns.actions', 'Actions'),
     );
 
-    this.tableBody = table.createEl('div', { cls: 'routine-table__body' });
+    this.tableBody = table.createDiv( { cls: 'routine-table__body' });
 
     this.loadRows();
     this.applyFilters();
@@ -173,9 +180,7 @@ export class RoutineManagerModal extends Modal {
 
   private loadRows(): void {
     const taskFolderPath = this.plugin.pathManager.getTaskFolderPath();
-    const files = this.app.vault
-      .getMarkdownFiles()
-      .filter((file) => file.path.startsWith(`${taskFolderPath}/`));
+    const files = listFilesInFolder(this.app, taskFolderPath, { markdownOnly: true });
 
     this.rows = files
       .map((file) => {
@@ -211,7 +216,7 @@ export class RoutineManagerModal extends Modal {
     this.tableBody.empty();
 
     if (this.filtered.length === 0) {
-      this.tableBody.createEl('div', {
+      this.tableBody.createDiv( {
         cls: 'routine-empty',
         text: this.tv('status.noneFound', 'No routines found'),
       });
@@ -225,10 +230,10 @@ export class RoutineManagerModal extends Modal {
 
   private renderRow(row: RoutineRow, index: number): HTMLElement {
     const { file, fm } = row;
-    const rowEl = document.createElement('div');
+    const rowEl = createDiv();
     rowEl.classList.add('routine-table__row');
 
-    const titleCell = rowEl.createEl('div', { cls: 'routine-table__cell' });
+    const titleCell = rowEl.createDiv( { cls: 'routine-table__cell' });
     const link = titleCell.createEl('a', {
       text: file.basename,
       attr: { href: '#' },
@@ -241,42 +246,42 @@ export class RoutineManagerModal extends Modal {
       })()
     });
 
-    rowEl.createEl('div', {
+    rowEl.createDiv( {
       cls: 'routine-table__cell',
       text: this.typeLabel(fm.routine_type),
     });
 
-    rowEl.createEl('div', {
+    rowEl.createDiv( {
       cls: 'routine-table__cell',
       text: String(Math.max(1, Number(fm.routine_interval ?? 1))),
     });
 
-    rowEl.createEl('div', {
+    rowEl.createDiv( {
       cls: 'routine-table__cell',
       text: this.weekdayLabel(fm),
     });
 
-    rowEl.createEl('div', {
+    rowEl.createDiv( {
       cls: 'routine-table__cell',
       text: this.weekLabel(fm),
     });
 
-    rowEl.createEl('div', {
+    rowEl.createDiv( {
       cls: 'routine-table__cell',
       text: this.scheduledTimeLabel(fm),
     });
 
-    rowEl.createEl('div', {
+    rowEl.createDiv( {
       cls: 'routine-table__cell',
       text: fm.routine_start || '-',
     });
 
-    rowEl.createEl('div', {
+    rowEl.createDiv( {
       cls: 'routine-table__cell',
       text: fm.routine_end || '-',
     });
 
-    const enabledCell = rowEl.createEl('div', { cls: 'routine-table__cell' });
+    const enabledCell = rowEl.createDiv( { cls: 'routine-table__cell' });
     const isEnabled = fm.routine_enabled !== false;
     const toggle = enabledCell.createEl('button', {
       text: isEnabled ? '✓' : '×',
@@ -297,7 +302,7 @@ export class RoutineManagerModal extends Modal {
       })()
     });
 
-    const actionsCell = rowEl.createEl('div', {
+    const actionsCell = rowEl.createDiv( {
       cls: 'routine-table__cell routine-table__cell--actions',
     });
     const editBtn = actionsCell.createEl('button', {
@@ -312,18 +317,15 @@ export class RoutineManagerModal extends Modal {
 
     editBtn.addEventListener('click', () => {
       const { file: currentFile } = this.filtered[index];
-      // Disable parent modal to prevent its focus trap from interfering
-      // with native <select> dropdowns in the child modal
-      this.containerEl.setAttribute('inert', '');
+      // The editor is a Modal of its own, so Obsidian stacks it above this one
+      // and moves the focus trap along with it. The `inert` toggle that used to
+      // guard native <select> dropdowns is no longer needed.
       new RoutineEditModal(
         this.app,
         this.plugin,
         currentFile,
         (updatedFm) => {
           void this.refreshRow(currentFile, undefined, updatedFm);
-        },
-        () => {
-          this.containerEl.removeAttribute('inert');
         },
       ).open();
     });
@@ -495,10 +497,10 @@ export class RoutineManagerModal extends Modal {
     return typeof single === 'number' ? [single] : [];
   }
 
-  private getMonthlyMonthdaySet(fm: RoutineFrontmatter): Array<number | 'last'> {
+  private getMonthlyMonthdaySet(fm: RoutineFrontmatter): RoutineMonthday[] {
     if (Array.isArray(fm.routine_monthdays) && fm.routine_monthdays.length) {
       return fm.routine_monthdays.filter(
-        (value): value is number | 'last' =>
+        (value): value is RoutineMonthday =>
           value === 'last' || (typeof value === 'number' && value >= 1 && value <= 31),
       );
     }
@@ -511,12 +513,31 @@ export class RoutineManagerModal extends Modal {
 
   private async updateRoutineEnabled(file: TFile, enabled: boolean): Promise<void> {
     await this.app.fileManager.processFrontMatter(file, (frontmatter: RoutineFrontmatter) => {
-      frontmatter.routine_enabled = enabled;
       const fmRecord = frontmatter as Record<string, unknown>;
+      const previousTargetDateValue = fmRecord['target_date'];
+      const previousTargetDate =
+        typeof previousTargetDateValue === 'string' && previousTargetDateValue.length > 0
+          ? previousTargetDateValue
+          : undefined;
+      const wasEnabled = frontmatter.routine_enabled !== false;
       if (!enabled) {
-        fmRecord['target_date'] = this.getCurrentViewDateString();
+        const viewDate = this.getCurrentViewDateString();
+        const newTargetDate = resolveTargetDateOnDisable(fmRecord, viewDate, {
+          wasEnabled,
+          previousTargetDate,
+        });
+        frontmatter.routine_enabled = false;
+        if (newTargetDate) {
+          fmRecord['target_date'] = newTargetDate;
+          delete fmRecord['routine_disabled_without_target_date'];
+        } else {
+          delete fmRecord['target_date'];
+          fmRecord['routine_disabled_without_target_date'] = true;
+        }
       } else {
+        frontmatter.routine_enabled = true;
         delete fmRecord['target_date'];
+        delete fmRecord['routine_disabled_without_target_date'];
       }
       return frontmatter;
     });
@@ -560,6 +581,7 @@ export class RoutineManagerModal extends Modal {
     let success = false;
     await this.app.fileManager.processFrontMatter(file, (frontmatter: RoutineFrontmatter) => {
       frontmatter.isRoutine = false;
+      delete frontmatter.obsidian_sync;
       frontmatter.routine_end = `${yyyy}-${mm}-${dd}`;
       // Clean up legacy Japanese field name using record access
       const fmRecord = frontmatter as Record<string, unknown>;

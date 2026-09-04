@@ -1,4 +1,22 @@
 // Obsidian API のモック
+
+// The modal and settings primitives come from the shared module so that this
+// mock and the tests that declare their own `jest.mock('obsidian', ...)`
+// factory agree on one behaviour: real jsdom trees matching Obsidian's own
+// markup, a modal that opens on the active window, and a `Setting` whose
+// controls actually land in the container. They keep the `__triggerChange` /
+// `__triggerEvent` / `__click` helpers the settings suites drive them with.
+const {
+  ButtonComponent,
+  DropdownComponent,
+  ExtraButtonComponent,
+  Modal,
+  Setting,
+  TextAreaComponent,
+  TextComponent,
+  ToggleComponent,
+} = require('../tests/setup/obsidian-modal-mock')
+
 const Plugin = jest.fn().mockImplementation(() => ({
   onload: jest.fn(),
   onunload: jest.fn(),
@@ -37,63 +55,90 @@ const TFile = jest.fn().mockImplementation(function (path = 'test-file.md') {
 const Notice = jest.fn()
 
 
-const PluginSettingTab = jest.fn().mockImplementation(() => ({
-  display: jest.fn(),
-}))
+/**
+ * A real class, so subclasses can call super() and inherit the declarative
+ * settings surface. The previous jest.fn() stand-in forced every settings suite
+ * to build tabs with Object.create() to dodge the constructor.
+ *
+ * getControlValue/setControlValue mirror PluginSettingTab's documented
+ * behavior: read from and write to `plugin.settings`, persisting through the
+ * plugin's own saveSettings().
+ */
+class SettingTab {
+  constructor(app, plugin) {
+    this.app = app
+    this.plugin = plugin
+    this.containerEl = createMockElement('div')
+    this.settingItems = []
+  }
 
-const SettingInstances = []
+  getSettingDefinitions() {
+    return []
+  }
 
-class TextComponent {
+  update() {
+    this.settingItems = this.getSettingDefinitions()
+  }
+
+  refreshDomState() {}
+
+  getControlValue(key) {
+    return this.plugin?.settings?.[key]
+  }
+
+  async setControlValue(key, value) {
+    if (this.plugin?.settings) {
+      this.plugin.settings[key] = value
+    }
+    await this.plugin?.saveSettings?.()
+  }
+
+  display() {}
+
+  hide() {}
+}
+
+const PluginSettingTab = SettingTab
+
+/**
+ * Enough of SettingGroup for a `render:` callback to mount into. Real
+ * definitions receive one of these as their second argument.
+ */
+class SettingGroup {
   constructor(containerEl) {
-    this.inputEl = createMockElement('input')
-    this.inputElListeners = {}
-    this.inputEl.addEventListener = jest.fn((type, handler) => {
-      if (!this.inputElListeners[type]) {
-        this.inputElListeners[type] = []
-      }
-      this.inputElListeners[type].push(handler)
-      return undefined
-    })
-    this.inputEl.dispatchEvent = jest.fn((event) => {
-      const listeners = this.inputElListeners[event.type] || []
-      listeners.forEach((listener) => listener(event))
-    })
-    this._onChange = null
-    this._onBlur = null
-    this.containerEl = containerEl
-    containerEl?.appendChild?.(this.inputEl)
+    this.containerEl = containerEl ?? createMockElement('div')
+    // Match the container's kind: a real DOM node cannot adopt a mock element,
+    // and callers pass either depending on what the code under test builds.
+    this.listEl =
+      typeof Node !== 'undefined' && this.containerEl instanceof Node
+        ? this.containerEl.ownerDocument.createElement('div')
+        : createMockElement('div')
+    this.containerEl.appendChild?.(this.listEl)
+    this.heading = undefined
   }
 
-  setPlaceholder() {
+  setHeading(text) {
+    this.heading = text
     return this
   }
 
-  setValue(value) {
-    this.inputEl.value = value
+  addClass(...classes) {
+    classes.forEach((cls) => this.containerEl.classList?.add?.(cls))
     return this
   }
 
-  getValue() {
-    return this.inputEl.value
-  }
-
-  onChange(callback) {
-    this._onChange = callback
+  addSetting(cb) {
+    const setting = new Setting(this.listEl)
+    cb?.(setting)
     return this
   }
 
-  async __triggerChange(value) {
-    this.setValue(value)
-    if (this._onChange) {
-      await this._onChange(value)
-    }
+  addSearch() {
+    return this
   }
 
-  async __triggerEvent(type) {
-    const listeners = this.inputElListeners[type] || []
-    for (const listener of listeners) {
-      await listener({ type, target: this.inputEl })
-    }
+  addExtraButton() {
+    return this
   }
 }
 
@@ -133,33 +178,6 @@ class AbstractInputSuggest {
   renderSuggestion() {}
 }
 
-const Setting = jest.fn().mockImplementation(() => {
-  const settingInstance = {
-    setName: jest.fn().mockReturnThis(),
-    setDesc: jest.fn().mockReturnThis(),
-    addToggle: jest.fn().mockReturnThis(),
-    addText: jest.fn().mockImplementation(function (callback) {
-      if (!this.__textComponents) {
-        this.__textComponents = []
-      }
-      const text = new TextComponent(createMockElement('div'))
-      this.__textComponents.push(text)
-      if (typeof callback === 'function') {
-        callback(text)
-      }
-      return this
-    }),
-    addTextArea: jest.fn().mockReturnThis(),
-    addButton: jest.fn().mockReturnThis(),
-    addDropdown: jest.fn().mockReturnThis(),
-    addSlider: jest.fn().mockReturnThis(),
-    addExtraButton: jest.fn().mockReturnThis(),
-  }
-  SettingInstances.push(settingInstance)
-  return settingInstance
-})
-Setting.__instances = SettingInstances
-
 const momentLib = require('moment')
 const moment = (...args) => momentLib(...args)
 Object.assign(moment, momentLib)
@@ -171,6 +189,7 @@ const createMockElement = (tag = 'div') => {
   const element = {
     tagName: tag.toUpperCase(),
     children: [],
+    __attributes: {},
     style: {},
     textContent: "",
     innerHTML: "",
@@ -184,10 +203,41 @@ const createMockElement = (tag = 'div') => {
       remove: jest.fn(),
       contains: jest.fn(),
     },
+    // Obsidian augments HTMLElement with these; code under test uses them
+    // interchangeably with classList.
+    addClass: jest.fn(function (...classes) {
+      const present = this.className ? this.className.split(' ') : []
+      classes.forEach((cls) => {
+        if (cls && !present.includes(cls)) present.push(cls)
+      })
+      this.className = present.join(' ')
+      return this
+    }),
+    removeClass: jest.fn(function (...classes) {
+      const present = this.className ? this.className.split(' ') : []
+      this.className = present.filter((cls) => !classes.includes(cls)).join(' ')
+      return this
+    }),
+    hasClass: jest.fn(function (cls) {
+      return this.className ? this.className.split(' ').includes(cls) : false
+    }),
+    setText: jest.fn(function (text) {
+      this.textContent = text
+      return this
+    }),
     addEventListener: jest.fn(),
     removeEventListener: jest.fn(),
-    setAttribute: jest.fn(),
-    getAttribute: jest.fn(),
+    // Attributes are readable back: code under test sets aria-label and the
+    // like through createEl's `attr`, and a test that cannot read them can
+    // only assert against internals.
+    setAttribute: jest.fn(function (name, value) {
+      this.__attributes[name] = String(value)
+    }),
+    getAttribute: jest.fn(function (name) {
+      return Object.hasOwn(this.__attributes, name)
+        ? this.__attributes[name]
+        : null
+    }),
     appendChild: jest.fn(function(child) {
       this.children.push(child)
       return child
@@ -262,16 +312,20 @@ const createMockElement = (tag = 'div') => {
       if (options.attr) {
         Object.entries(options.attr).forEach(([key, value]) => {
           el[key] = value
+          el.setAttribute(key, value)
         })
       }
       this.appendChild(el)
       return el
     }),
+    createDiv: jest.fn(function(options = {}) {
+      return this.createEl('div', options)
+    }),
     createSpan: jest.fn(function(options = {}) {
-      const span = createMockElement('span')
-      if (options.text) span.textContent = options.text
-      this.appendChild(span)
-      return span
+      return this.createEl('span', options)
+    }),
+    createSvg: jest.fn(function(tag, options = {}) {
+      return this.createEl(tag, options)
     }),
     empty: jest.fn(function() {
       this.children = []
@@ -279,17 +333,6 @@ const createMockElement = (tag = 'div') => {
     }),
   }
   return element
-}
-
-class Modal {
-  constructor(app) {
-    this.app = app
-    this.titleEl = createMockElement('h1')
-    this.contentEl = createMockElement('div')
-    this.open = jest.fn()
-    this.close = jest.fn()
-    this.setTitle = jest.fn()
-  }
 }
 
 class SuggestModal {
@@ -368,12 +411,57 @@ const normalizePath = (path) => {
   return path.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/\.$/, '')
 }
 
+const createEl = (tag, options = {}) => createMockElement(tag).createEl
+  ? (() => {
+      const parent = createMockElement('div')
+      return parent.createEl(tag, options)
+    })()
+  : createMockElement(tag)
+
+const createDiv = (options = {}) => {
+  const parent = createMockElement('div')
+  return parent.createDiv(options)
+}
+
+const createSpan = (options = {}) => {
+  const parent = createMockElement('div')
+  return parent.createSpan(options)
+}
+
+const createSvg = (tag, options = {}) => {
+  const parent = createMockElement('div')
+  return parent.createSvg(tag, options)
+}
+
+const activeDocument = document
+const activeWindow = window
+const getLanguage = jest.fn(() => 'en')
+const setIcon = jest.fn((element, iconId) => {
+  element?.setAttribute?.('data-icon', iconId)
+})
+
+if (typeof globalThis.createDiv === 'undefined') {
+  Object.assign(globalThis, {
+    activeDocument,
+    activeWindow,
+    createEl,
+    createDiv,
+    createSpan,
+    createSvg,
+  })
+}
+
 const TFolder = jest.fn().mockImplementation(() => ({
   path: "test-folder",
   name: "test-folder",
 }))
 
+// Suites that need a non-desktop runtime mock 'obsidian' locally; the shared
+// mock stands in for the ordinary case, an Obsidian desktop app.
+const Platform = { isDesktop: true, isMobile: false }
+
 module.exports = {
+  Platform,
   Plugin,
   ItemView,
   WorkspaceLeaf,
@@ -382,12 +470,24 @@ module.exports = {
   Modal,
   SuggestModal,
   TextComponent,
+  ButtonComponent,
+  ExtraButtonComponent,
   AbstractInputSuggest,
   Notice,
   PluginSettingTab,
+  SettingTab,
   Setting,
+  SettingGroup,
   moment,
   requestUrl,
+  activeDocument,
+  activeWindow,
+  createEl,
+  createDiv,
+  createSpan,
+  createSvg,
+  getLanguage,
+  setIcon,
   normalizePath,
   mockApp,
   mockLeaf,

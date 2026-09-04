@@ -1,8 +1,9 @@
-import { App } from "obsidian"
+import { App } from 'obsidian'
 import type { GoogleCalendarSettings, TaskInstance } from "../../../types"
 import { ensureFrontmatterObject } from "../../../utils/frontmatter"
 import { isTimeString } from "../../../types/TaskFields"
 import type { SectionConfigService } from "../../../services/SectionConfigService"
+import { t } from "../../../i18n"
 
 const MAX_DESCRIPTION_LENGTH = 2000
 
@@ -51,12 +52,12 @@ export class GoogleCalendarService {
       options.overrideDateKey,
     )
     if (!dateKey) {
-      throw new Error("日付を特定できませんでした")
+      throw new Error(t("taskChuteView.calendar.export.errors.dateUnavailable", "Could not determine the date"))
     }
 
     const startTime = this.resolveStartTime(inst, options.overrideStartTime)
     if (!startTime) {
-      throw new Error("開始時刻を決められませんでした")
+      throw new Error(t("taskChuteView.calendar.export.errors.startTimeUnavailable", "Could not determine the start time"))
     }
 
     const recurrence = this.buildRecurrenceRule(inst)
@@ -107,7 +108,7 @@ export class GoogleCalendarService {
 
   open(url: string): void {
     if (typeof window !== "undefined") {
-      window.open(url, "_blank", "noopener")
+      activeWindow.open(url, "_blank", "noopener")
     }
   }
 
@@ -159,7 +160,10 @@ export class GoogleCalendarService {
   ): string | null {
     if (overrideStartTime !== undefined && overrideStartTime !== null) {
       if (!isTimeString(overrideStartTime)) {
-        throw new Error("開始時刻はHH:mm形式で入力してください")
+        throw new Error(t(
+          "taskChuteView.calendar.export.errors.startTimeFormat",
+          "Enter the start time in 24-hour hh:mm format",
+        ))
       }
       return overrideStartTime
     }
@@ -198,7 +202,10 @@ export class GoogleCalendarService {
       overrideDurationMinutes !== null
     ) {
       if (!Number.isFinite(overrideDurationMinutes) || overrideDurationMinutes <= 0) {
-        throw new Error("所要時間は1分以上の数値を入力してください")
+        throw new Error(t(
+          "taskChuteView.calendar.export.errors.durationInvalid",
+          "Enter a duration of at least 1 minute",
+        ))
       }
       return Math.round(overrideDurationMinutes)
     }

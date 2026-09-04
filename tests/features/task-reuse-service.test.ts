@@ -61,14 +61,21 @@ describe('TaskReuseService', () => {
         mergeDayState: jest.fn(),
         clearCache: jest.fn(),
         renameTaskPath: jest.fn(),
-      } as unknown as TaskChutePluginLike['dayStateService'],
+      },
       routineAliasService: {} as TaskChutePluginLike['routineAliasService'],
       pathManager: {} as TaskChutePluginLike['pathManager'],
-      settings: { slotKeys: {} },
+      settings: { slotKeys: {}, useOrderBasedSort: true },
       saveSettings: jest.fn(),
       _log: jest.fn(),
       _notify: jest.fn(),
-      manifest: { id: 'taskchute-plus', name: 'TaskChute Plus', version: '1.0.0', minAppVersion: '1.4.0' },
+      manifest: {
+        id: 'taskchute-plus',
+        name: 'TaskChute Plus',
+        version: '1.0.0',
+        minAppVersion: '1.4.0',
+        author: 'test',
+        description: 'test plugin',
+      },
     }
   }
 
@@ -89,6 +96,51 @@ describe('TaskReuseService', () => {
     expect(plugin.app.fileManager.processFrontMatter).not.toHaveBeenCalled()
     expect(dateService.saveDay).toHaveBeenCalled()
     expect(NoticeMock).toHaveBeenCalled()
+  })
+
+  test('reuseTaskAtDate derives duplicate slot from scheduled_time when slot is omitted', async () => {
+    const plugin = createPlugin()
+    const dateService = plugin.dayStateService
+    const dayState = await dateService.loadDay(plugin.dayStateService.getDateFromKey('2025-11-07'))
+    const metadataCache = plugin.app.metadataCache as unknown as { getFileCache: jest.Mock }
+    metadataCache.getFileCache.mockReturnValue({
+      frontmatter: { taskId: 'tc-task-sample', scheduled_time: '09:00' },
+    })
+    const service = new TaskReuseService(plugin)
+
+    await service.reuseTaskAtDate('TaskChute/Task/sample.md', '2025-11-07')
+
+    expect(dayState.duplicatedInstances).toHaveLength(1)
+    expect(dayState.duplicatedInstances[0]?.slotKey).toBe('8:00-12:00')
+  })
+
+  test('reuseTaskAtDate records schedule overrides instead of falling back to original frontmatter', async () => {
+    const plugin = createPlugin()
+    const dateService = plugin.dayStateService
+    const dayState = await dateService.loadDay(plugin.dayStateService.getDateFromKey('2025-11-07'))
+    const metadataCache = plugin.app.metadataCache as unknown as { getFileCache: jest.Mock }
+    metadataCache.getFileCache.mockReturnValue({
+      frontmatter: {
+        taskId: 'tc-task-sample',
+        scheduled_time: '17:30',
+        reminder_time: '17:25',
+      },
+    })
+    const service = new TaskReuseService(plugin)
+
+    const result = await service.reuseTaskAtDate('TaskChute/Task/sample.md', '2025-11-07', {
+      scheduledTime: '09:00',
+      reminderTime: '08:55',
+    })
+
+    expect(result.instanceId).toEqual(expect.any(String))
+    expect(dayState.duplicatedInstances).toHaveLength(1)
+    expect(dayState.duplicatedInstances[0]).toMatchObject({
+      originalPath: 'TaskChute/Task/sample.md',
+      slotKey: '8:00-12:00',
+      scheduledTime: '09:00',
+      reminderTime: '08:55',
+    })
   })
 
   test('reuseTaskAtDate marks path-level hidden as restored and records duplicate', async () => {

@@ -1,3 +1,4 @@
+import 'obsidian'
 import { TaskChuteView } from "../features/core/views/TaskChuteView"
 import { TaskChuteSettingTab } from "../settings"
 import { VIEW_TYPE_TASKCHUTE, VIEW_TYPE_PROJECT_BOARD, type TaskChutePlugin } from "../types"
@@ -6,6 +7,7 @@ import { createCommandRegistrar } from "../commands/registerTaskCommands"
 import type { CommandRegistrar } from "../types/Commands"
 import { RibbonManager } from "./ribbon/RibbonManager"
 import { LocaleCoordinator } from "./locale/LocaleCoordinator"
+import { initializeLocaleManager } from "../i18n"
 import { ensureRequiredFolders, initializeServices } from "./serviceFactory"
 import { DEFAULT_SETTINGS } from "../settings"
 import type { TaskChuteSettings } from "../types"
@@ -17,6 +19,9 @@ import {
 } from "./context/PluginContext"
 import { TaskIdManager } from "../services/TaskIdManager"
 import { ReminderSystemManager } from "../features/reminder/services/ReminderSystemManager"
+import { createAiTaskManager } from "../features/ai-task"
+import type { AiTaskManager } from "../features/ai-task/services/AiTaskManager"
+import { createLicenseManager } from "../features/license"
 
 export async function prepareSettings(
   plugin: TaskChutePlugin,
@@ -32,6 +37,39 @@ export async function prepareSettings(
   if (typeof settings.useOrderBasedSort !== "boolean")
     settings.useOrderBasedSort = true
   if (!settings.languageOverride) settings.languageOverride = "auto"
+  if (typeof settings.showTaskCreationAdvancedSettings !== "boolean") {
+    settings.showTaskCreationAdvancedSettings = false
+  }
+  if (!Number.isFinite(settings.defaultReminderMinutes)) {
+    settings.defaultReminderMinutes = 5
+  } else {
+    settings.defaultReminderMinutes = Math.max(
+      0,
+      Math.round(settings.defaultReminderMinutes ?? 5),
+    )
+  }
+  if (typeof settings.aiTaskEnabled !== "boolean") {
+    settings.aiTaskEnabled = false
+  }
+  if (settings.aiTaskRunMode !== "terminal" && settings.aiTaskRunMode !== "headless") {
+    settings.aiTaskRunMode = "terminal"
+  }
+  if (!Number.isFinite(settings.aiTaskLogRetentionDays)) {
+    settings.aiTaskLogRetentionDays = 30
+  } else {
+    settings.aiTaskLogRetentionDays = Math.max(
+      1,
+      Math.round(settings.aiTaskLogRetentionDays ?? 30),
+    )
+  }
+  // Stored raw so the server can apply its own normalization; an empty string
+  // must become undefined, or every request would fail with malformed_code.
+  if (typeof settings.licenseCode === "string") {
+    const trimmed = settings.licenseCode.trim()
+    settings.licenseCode = trimmed.length > 0 ? trimmed : undefined
+  } else if (settings.licenseCode !== undefined) {
+    settings.licenseCode = undefined
+  }
 
   // Lightweight migration from legacy individual paths -> new base model
   if (!settings.locationMode) {
@@ -112,6 +150,25 @@ export async function bootstrapPlugin(
     plugin._log?.("warn", "Failed to assign task IDs", error)
   }
 
+  // Before the settings tab: registering a tab makes Obsidian read its
+  // definitions right away to build the search index, and the pro page decides
+  // its whole shape from whether this manager exists. Created later, that first
+  // read sees nothing and the page keeps offering the "unexpected error" row
+  // instead of the activation form. It is also the third gate in
+  // createAiTaskManager below.
+  try {
+    plugin.licenseManager = createLicenseManager(plugin)
+  } catch (error) {
+    plugin._log?.("warn", "[TaskChute] Failed to initialize license manager:", error)
+  }
+
+  // Also before the settings tab, and for the same reason: that first read
+  // resolves every label through t(), so the locale has to be settled or the
+  // whole pane is captured in English no matter what Obsidian's language is.
+  // LocaleCoordinator re-runs this below once the listeners it notifies exist;
+  // repeating it with the same override is a no-op.
+  initializeLocaleManager(plugin.settings.languageOverride ?? "auto")
+
   try {
     plugin.addSettingTab(new TaskChuteSettingTab(plugin.app, plugin))
   } catch (error) {
@@ -153,8 +210,6 @@ export async function bootstrapPlugin(
     reminderManager = new ReminderSystemManager({
       app: plugin.app,
       settings: plugin.settings,
-      registerInterval: (callback, intervalMs) =>
-        window.setInterval(callback, intervalMs),
       registerEvent: (eventRef) => {
         plugin.registerEvent(eventRef)
         return eventRef
@@ -169,6 +224,17 @@ export async function bootstrapPlugin(
     plugin._log?.("warn", "[TaskChute] Failed to initialize reminder system:", error)
   }
 
+  // Initialize the AI task manager (inert unless enabled AND on desktop AND licensed)
+  let aiTaskManager: AiTaskManager | undefined
+  try {
+    aiTaskManager = createAiTaskManager(plugin)
+    if (aiTaskManager) {
+      plugin._log?.("debug", "[TaskChute] AI task manager initialized")
+    }
+  } catch (error) {
+    plugin._log?.("warn", "[TaskChute] Failed to initialize AI task manager:", error)
+  }
+
   const context = createPluginContext({
     pathManager,
     dayStateService,
@@ -178,6 +244,7 @@ export async function bootstrapPlugin(
     ribbonManager,
     localeCoordinator,
     reminderManager,
+    aiTaskManager,
   })
 
   attachPluginContext(plugin, context)

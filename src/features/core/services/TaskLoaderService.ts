@@ -17,6 +17,12 @@ import DayStateStoreService from '../../../services/DayStateStoreService'
 import { extractTaskIdFromFrontmatter } from '../../../services/TaskIdManager'
 import { isDeleted as isDeletedEntry, isHidden as isHiddenEntry, isLegacyDeletionEntry, getEffectiveDeletedAt } from '../../../services/dayState/conflictResolver'
 import type { SectionConfigService } from '../../../services/SectionConfigService'
+import { normalizeRecipeReference } from '../../recipe/services/RecipeService'
+import { t } from '../../../i18n'
+import { listFilesInFolder } from '../../../utils/vaultFiles'
+import { resolveTaskDisplayTitle } from '../../../utils/taskDisplayTitle'
+import { readAiTaskConfig } from '../../ai-task/services/AiTaskFrontmatterReader'
+import { readObsidianTaskLinkConfig } from '../../ai-task/services/ObsidianTaskLinkConfig'
 
 interface TaskFrontmatterWithLegacy extends RoutineFrontmatter {
   estimatedMinutes?: number
@@ -50,6 +56,8 @@ interface NormalizedExecution {
 interface DuplicatedRecord extends DuplicatedInstance {
   slotKey?: string
   originalSlotKey?: string
+  scheduledTime?: string | null
+  reminderTime?: string | null
 }
 
 interface VaultStat {
@@ -78,6 +86,8 @@ export interface TaskLoaderHost {
   dayStateManager: DayStateStoreService
   tasks: TaskData[]
   taskInstances: TaskInstance[]
+  /** Non-due linked AI routines kept out of the visible daily list. */
+  linkedAiTaskCandidates?: TaskInstance[]
   renderTaskList: () => void
   getCurrentDateString: () => string
   generateInstanceId: (task: TaskData, dateKey: string) => string
@@ -89,7 +99,7 @@ export interface TaskLoaderHost {
 const DEFAULT_SLOT_KEY = 'none'
 
 function resolveTaskId(metadata?: TaskFrontmatterWithLegacy): string | undefined {
-  return extractTaskIdFromFrontmatter(metadata as Record<string, unknown> | undefined)
+  return extractTaskIdFromFrontmatter(metadata)
 }
 
 function promoteDeletedEntriesToTaskId(
@@ -243,6 +253,7 @@ export class TaskLoaderService {
 export async function loadTasksForContext(context: TaskLoaderHost): Promise<void> {
   context.tasks = []
   context.taskInstances = []
+  context.linkedAiTaskCandidates = []
 
   const dateKey = context.getCurrentDateString()
 
@@ -281,6 +292,10 @@ export async function loadTasksForContext(context: TaskLoaderHost): Promise<void
       if (isActiveRoutine) {
         if (shouldShowRoutineTask(frontmatter, dateKey)) {
           await createRoutineTask(context, file, frontmatter, dateKey)
+        } else if (isObsidianLinkedAiRoutine(frontmatter)) {
+          await createRoutineTask(context, file, frontmatter, dateKey, {
+            candidateOnly: true,
+          })
         }
       } else {
         let shouldShow: boolean
@@ -295,11 +310,11 @@ export async function loadTasksForContext(context: TaskLoaderHost): Promise<void
       }
     }
 
-    await addDuplicatedInstances(context, dateKey)
+    await addDuplicatedInstances(context, dateKey, executions)
     context.renderTaskList()
   } catch (error) {
     console.error('Failed to load tasks', error)
-    new Notice('タスクの読み込みに失敗しました')
+    new Notice(t('taskChuteView.notices.taskLoadFailed', 'Failed to load tasks'))
   }
 }
 
@@ -380,6 +395,7 @@ function createTaskFromExecutions(
     project: toStringField(metadata?.project),
     projectPath: projectInfo?.path,
     projectTitle: projectInfo?.title,
+    recipePath: normalizeRecipeReference(metadata?.recipe),
     isRoutine: isRoutineTask,
     createdMillis,
     routine_type: isRoutineTask ? metadata?.routine_type : undefined,
@@ -438,6 +454,7 @@ async function createNonRoutineTask(
     project: toStringField(metadata?.project),
     projectPath: projectInfo?.path,
     projectTitle: projectInfo?.title,
+    recipePath: normalizeRecipeReference(metadata?.recipe),
     isRoutine: isRoutineTask,
     createdMillis,
     routine_type: isRoutineTask ? metadata?.routine_type : undefined,
@@ -623,6 +640,7 @@ async function createRoutineTask(
   file: TFile,
   metadata: TaskFrontmatterWithLegacy,
   dateKey: string,
+  options: { candidateOnly?: boolean } = {},
 ): Promise<void> {
   const rule = RoutineService.parseFrontmatter(metadata)
   if (!rule || rule.enabled === false) return
@@ -641,6 +659,7 @@ async function createRoutineTask(
     project: toStringField(metadata.project),
     projectPath: projectInfo?.path,
     projectTitle: projectInfo?.title,
+    recipePath: normalizeRecipeReference(metadata.recipe),
     isRoutine: true,
     createdMillis,
     routine_type: rule.type,
@@ -662,8 +681,6 @@ async function createRoutineTask(
     taskId,
   }
 
-  context.tasks.push(taskData)
-
   const { value: rawStoredSlot } = getSlotOverrideValue(dayState.slotOverrides, taskId, file.path)
   const storedSlot = rawStoredSlot && context.getSectionConfig().isValidSlotKey(rawStoredSlot) ? rawStoredSlot : undefined
   const slotKey = storedSlot ?? context.getSectionConfig().calculateSlotKeyFromTime(getScheduledTime(metadata) || undefined) ?? DEFAULT_SLOT_KEY
@@ -675,6 +692,15 @@ async function createRoutineTask(
     date: dateKey,
     createdMillis,
   }
+
+  if (options.candidateOnly) {
+    if (isVisibleInstance(context, instance.instanceId, file.path, dateKey, taskData.taskId)) {
+      context.linkedAiTaskCandidates?.push(instance)
+    }
+    return
+  }
+
+  context.tasks.push(taskData)
 
   if (isVisibleInstance(context, instance.instanceId, file.path, dateKey, taskData.taskId)) {
     context.taskInstances.push(instance)
@@ -694,6 +720,18 @@ function shouldShowRoutineTask(
     : undefined
   const rule = RoutineService.parseFrontmatter(metadata)
   return RoutineService.isDue(dateKey, rule, movedTargetDate)
+}
+
+/**
+ * A linked AI routine is an event hook as well as a scheduled task. Keep a
+ * non-visible candidate addressable on non-due days so a matching human-task
+ * click can materialize it without affecting daily totals or reminders.
+ */
+function isObsidianLinkedAiRoutine(
+  metadata: TaskFrontmatterWithLegacy,
+): boolean {
+  const record = metadata as Record<string, unknown>
+  return readAiTaskConfig(record) !== null && readObsidianTaskLinkConfig(record) !== null
 }
 
 async function shouldShowDisabledRoutineTask(
@@ -780,8 +818,28 @@ async function shouldShowDisabledRoutineTask(
     return targetDate === dateKey
   }
 
+  const disabledWithoutTargetDate =
+    metaRecord?.['routine_disabled_without_target_date'] === true
+  if (disabledWithoutTargetDate) {
+    return false
+  }
+
   // 3. Fallback for existing data without target_date: show on today only
-  return dateKey === formatDate(new Date())
+  // But respect date bounds - don't show expired or not-yet-started routines
+  const routineEnd = metaRecord?.['routine_end'] as string | undefined
+  if (routineEnd && routineEnd < dateKey) return false
+  const routineStart = metaRecord?.['routine_start'] as string | undefined
+  if (routineStart && routineStart > dateKey) return false
+  const todayKey = formatDate(new Date())
+  if (dateKey !== todayKey) return false
+
+  const dueRule = RoutineService.parseFrontmatter({
+    ...(metaRecord ?? {}),
+    isRoutine: true,
+    routine_enabled: true,
+  })
+  if (!dueRule) return false
+  return RoutineService.isDue(dateKey, dueRule)
 }
 
 async function shouldShowNonRoutineTask(
@@ -904,23 +962,48 @@ async function shouldShowNonRoutineTask(
   return createdKey === dateKey
 }
 
-async function addDuplicatedInstances(context: TaskLoaderHost, dateKey: string): Promise<void> {
+async function addDuplicatedInstances(
+  context: TaskLoaderHost,
+  dateKey: string,
+  executions: NormalizedExecution[] = [],
+): Promise<void> {
   try {
     const dayState = await ensureDayState(context, dateKey)
     const records = Array.isArray(dayState.duplicatedInstances)
       ? (dayState.duplicatedInstances as DuplicatedRecord[])
       : []
+    const originalTasksByPath = new Map<string, TaskData>(
+      context.tasks.map((task) => [task.path, task]),
+    )
 
     for (const record of records) {
       const { instanceId, originalPath, slotKey } = record
       if (!instanceId || !originalPath) continue
-      if (context.taskInstances.some((instance) => instance.instanceId === instanceId)) {
+      const existingInstance = context.taskInstances.find((instance) => instance.instanceId === instanceId)
+      if (existingInstance) {
+        existingInstance.isDuplicate = true
+        const duplicateTaskData = applyDuplicatedRecordOverrides(existingInstance.task, record)
+        if (duplicateTaskData !== existingInstance.task) {
+          existingInstance.task = duplicateTaskData
+          if (!context.tasks.includes(duplicateTaskData)) {
+            context.tasks.push(duplicateTaskData)
+          }
+        }
+        if (!existingInstance.originalSlotKey && record.originalSlotKey) {
+          existingInstance.originalSlotKey = record.originalSlotKey
+        }
+        if (!existingInstance.createdMillis && (record.createdMillis ?? record.timestamp)) {
+          existingInstance.createdMillis = record.createdMillis ?? record.timestamp
+        }
+        if (!existingInstance.task.taskId && record.originalTaskId) {
+          existingInstance.task.taskId = record.originalTaskId
+        }
         continue
       }
 
       const createdMillis = record.createdMillis ?? record.timestamp ?? Date.now()
 
-      let taskData = context.tasks.find((task) => task.path === originalPath)
+      let taskData = originalTasksByPath.get(originalPath)
       if (!taskData) {
         const file = context.app.vault.getAbstractFileByPath(originalPath)
         if (file instanceof TFile) {
@@ -936,11 +1019,13 @@ async function addDuplicatedInstances(context: TaskLoaderHost, dateKey: string):
               project: toStringField(metadata.project),
               projectPath: projectInfo?.path,
               projectTitle: projectInfo?.title,
+              recipePath: normalizeRecipeReference(metadata.recipe),
               isRoutine: metadata.isRoutine === true,
               scheduledTime: getScheduledTime(metadata) || undefined,
               reminder_time: normalizeReminderTime(metadata.reminder_time),
               taskId: record.originalTaskId ?? resolveTaskId(metadata),
             }
+            originalTasksByPath.set(originalPath, taskData)
           }
         }
       }
@@ -962,26 +1047,35 @@ async function addDuplicatedInstances(context: TaskLoaderHost, dateKey: string):
         taskData.taskId = record.originalTaskId
       }
 
-      context.tasks.push(taskData)
+      const duplicateTaskData = applyDuplicatedRecordOverrides(taskData, record)
+      context.tasks.push(duplicateTaskData)
 
+      const matchedExecution = executions.find((e) => e.instanceId === instanceId)
       const instance: TaskInstance = {
-        task: taskData,
+        task: duplicateTaskData,
         instanceId,
-        state: 'idle',
+        state: matchedExecution ? 'done' : 'idle',
         slotKey: slotKey
-          ?? context.getSectionConfig().calculateSlotKeyFromTime(taskData.scheduledTime)
+          ?? (matchedExecution?.slotKey)
+          ?? context.getSectionConfig().calculateSlotKeyFromTime(duplicateTaskData.scheduledTime)
           ?? DEFAULT_SLOT_KEY,
         date: dateKey,
         createdMillis,
+        isDuplicate: true,
+        ...(matchedExecution ? {
+          startTime: parseDateTime(matchedExecution.startTime, dateKey),
+          stopTime: parseDateTime(matchedExecution.stopTime, dateKey),
+          executedTitle: matchedExecution.taskTitle,
+        } : {}),
       }
 
       if (
         isVisibleInstance(
           context,
           instance.instanceId,
-          taskData.path,
+          duplicateTaskData.path,
           dateKey,
-          taskData.taskId,
+          duplicateTaskData.taskId,
           { ignorePathHidden: true },
         )
       ) {
@@ -991,6 +1085,51 @@ async function addDuplicatedInstances(context: TaskLoaderHost, dateKey: string):
   } catch (error) {
     console.error('Failed to restore duplicated instances', error)
   }
+}
+
+function applyDuplicatedRecordOverrides(taskData: TaskData, record: DuplicatedRecord): TaskData {
+  const hasScheduleOverride =
+    record.scheduledTime !== undefined || record.reminderTime !== undefined
+  if (!hasScheduleOverride) {
+    return taskData
+  }
+
+  const frontmatter = {
+    ...(taskData.frontmatter ?? {}),
+  }
+  const cloned: TaskData = {
+    ...taskData,
+    frontmatter,
+  }
+
+  if (record.scheduledTime !== undefined) {
+    if (record.scheduledTime === null) {
+      delete cloned.scheduledTime
+      delete frontmatter.scheduled_time
+    } else {
+      cloned.scheduledTime = record.scheduledTime
+      frontmatter.scheduled_time = record.scheduledTime
+    }
+    delete frontmatter['開始時刻']
+  }
+
+  if (record.reminderTime !== undefined) {
+    if (record.reminderTime === null) {
+      delete cloned.reminder_time
+      delete frontmatter.reminder_time
+    } else {
+      const normalized = normalizeReminderTime(record.reminderTime)
+      if (normalized) {
+        cloned.reminder_time = normalized
+        frontmatter.reminder_time = normalized
+      } else {
+        delete cloned.reminder_time
+        delete frontmatter.reminder_time
+      }
+    }
+  }
+
+  return cloned
 }
 
 async function ensureDayState(context: TaskLoaderHost, dateKey: string): Promise<DayState> {
@@ -1045,7 +1184,7 @@ function migrateDayStateSlotKeys(context: TaskLoaderHost, state: DayState): bool
   // Migrate duplicatedInstances – clear invalid slotKey/originalSlotKey for downstream re-calculation
   if (Array.isArray(state.duplicatedInstances)) {
     for (const dup of state.duplicatedInstances) {
-      const dupRecord = dup as DuplicatedRecord
+      const dupRecord = dup
       if (dupRecord.slotKey && !config.isValidSlotKey(dupRecord.slotKey)) {
         dupRecord.slotKey = undefined
         mutated = true
@@ -1172,7 +1311,10 @@ function resolveProjectInfo(
   const title = extractProjectTitle(metadata.project)
   if (!title) return undefined
 
-  const candidates = context.app.vault.getMarkdownFiles?.() ?? []
+  const projectFolderPath = context.plugin.pathManager.getProjectFolderPath()
+  const candidates = projectFolderPath
+    ? listFilesInFolder(context.app, projectFolderPath, { markdownOnly: true })
+    : []
   const file = candidates.find((candidate) => candidate.basename === title)
   if (!file) return { title }
   return { title, path: file.path }
@@ -1193,7 +1335,10 @@ function getFrontmatter(context: TaskLoaderHost, file: TFile): TaskFrontmatterWi
   return cache?.frontmatter as TaskFrontmatterWithLegacy | undefined
 }
 
-export function isTaskFile(content: string, frontmatter: TaskFrontmatterWithLegacy | undefined): boolean {
+export function isTaskFile(
+  content: string,
+  frontmatter: Pick<TaskFrontmatterWithLegacy, 'tags' | 'estimatedMinutes'> | undefined,
+): boolean {
   // Check for #task tag in content (legacy support)
   if (content.includes('#task')) return true
   // Check for 'task' in frontmatter tags (new format)
@@ -1212,50 +1357,13 @@ function deriveDisplayTitle(
   metadata: TaskFrontmatterWithLegacy | undefined,
   fallbackTitle: string | undefined,
 ): string {
-  const frontmatterTitle = toStringField((metadata as Record<string, unknown> | undefined)?.title)
-  if (frontmatterTitle) return frontmatterTitle
-  if (file) return file.basename
-  const executionTitle = toStringField(fallbackTitle)
-  if (executionTitle) return executionTitle
-  return 'Untitled task'
+  return resolveTaskDisplayTitle(metadata, file?.basename, fallbackTitle)
+    ?? 'Untitled task'
 }
 
 function getTaskFiles(context: TaskLoaderHost): TFile[] {
   const folderPath = context.plugin.pathManager.getTaskFolderPath()
-  const abstract = context.app.vault.getAbstractFileByPath(folderPath)
-
-  const collected: TFile[] = []
-
-  if (abstract && typeof abstract === 'object' && 'children' in abstract) {
-    const children = (abstract as { children?: unknown[] }).children ?? []
-    for (const child of children) {
-      if (isMarkdownFile(child)) {
-        collected.push(child)
-      }
-    }
-  }
-
-  if (collected.length > 0) {
-    return collected
-  }
-
-  const markdownFiles = context.app.vault.getMarkdownFiles?.() ?? []
-  return markdownFiles.filter((file) => file.path.startsWith(`${folderPath}/`))
-}
-
-function isMarkdownFile(candidate: unknown): candidate is TFile {
-  if (candidate instanceof TFile) {
-    return candidate.extension === 'md'
-  }
-  if (!candidate || typeof candidate !== 'object') {
-    return false
-  }
-  const maybe = candidate as { path?: unknown; extension?: unknown }
-  return (
-    typeof maybe.path === 'string' &&
-    typeof maybe.extension === 'string' &&
-    maybe.extension === 'md'
-  )
+  return listFilesInFolder(context.app, folderPath, { markdownOnly: true })
 }
 
 function toStringField(value: unknown): string | undefined {

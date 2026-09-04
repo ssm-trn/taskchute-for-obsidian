@@ -1,4 +1,6 @@
 import { App, Modal } from 'obsidian'
+import { createElCompat } from '../components/domCompat'
+import { createModalFooter } from '../components/modalFooter'
 
 export interface ConfirmModalOptions {
   title: string
@@ -7,44 +9,8 @@ export interface ConfirmModalOptions {
   cancelText?: string
   destructive?: boolean
   description?: string
-}
-
-type CreateElOptions = {
-  cls?: string | string[]
-  text?: string
-  type?: 'button' | 'reset' | 'submit'
-  attr?: Record<string, string>
-}
-
-const createElCompat = <K extends keyof HTMLElementTagNameMap>(
-  parent: HTMLElement,
-  tag: K,
-  options?: CreateElOptions,
-): HTMLElementTagNameMap[K] => {
-  const maybeCreateEl = (parent as HTMLElement & {
-    createEl?: (tagName: string, options?: Record<string, unknown>) => HTMLElement
-  }).createEl
-  if (typeof maybeCreateEl === 'function') {
-    return maybeCreateEl.call(parent, tag, options as Record<string, unknown>) as HTMLElementTagNameMap[K]
-  }
-  const element = document.createElement(tag)
-  if (options?.cls) {
-    const classes = Array.isArray(options.cls) ? options.cls : [options.cls]
-    element.classList.add(...classes)
-  }
-  if (options?.text !== undefined) {
-    element.textContent = options.text
-  }
-  if (options?.type !== undefined && 'type' in element) {
-    ;(element as HTMLButtonElement).type = options.type
-  }
-  if (options?.attr) {
-    Object.entries(options.attr).forEach(([key, value]) => {
-      element.setAttribute(key, value)
-    })
-  }
-  parent.appendChild(element)
-  return element
+  /** Info-only dialog: drop the cancel button so OK is the single way out. */
+  hideCancel?: boolean
 }
 
 class ConfirmModal extends Modal {
@@ -55,6 +21,7 @@ class ConfirmModal extends Modal {
   private readonly cancelText: string
   private readonly destructive: boolean
   private readonly description?: string
+  private readonly hideCancel: boolean
 
   constructor(app: App, options: ConfirmModalOptions, resolve: (value: boolean) => void) {
     super(app)
@@ -65,6 +32,7 @@ class ConfirmModal extends Modal {
     this.cancelText = options.cancelText ?? 'Cancel'
     this.destructive = options.destructive ?? false
     this.description = options.description
+    this.hideCancel = options.hideCancel ?? false
   }
 
   onOpen(): void {
@@ -76,7 +44,7 @@ class ConfirmModal extends Modal {
         contentEl.removeChild(contentEl.firstChild)
       }
     }
-    this.modalEl?.classList.add('taskchute-confirm-modal')
+    this.modalEl?.classList.add('taskchute-modal', 'taskchute-modal--no-close', 'taskchute-confirm-modal')
     if (this.destructive) {
       this.modalEl?.classList.add('taskchute-confirm-modal--destructive')
     }
@@ -89,7 +57,7 @@ class ConfirmModal extends Modal {
       if (index > 0) {
         createElCompat(messageEl, 'br')
       }
-      messageEl.appendChild(document.createTextNode(line))
+      messageEl.appendChild(activeDocument.createTextNode(line))
     })
 
     if (this.description) {
@@ -98,33 +66,43 @@ class ConfirmModal extends Modal {
         if (index > 0) {
           createElCompat(descriptionEl, 'br')
         }
-        descriptionEl.appendChild(document.createTextNode(line))
+        descriptionEl.appendChild(activeDocument.createTextNode(line))
       })
     }
 
-    const buttonGroup = createElCompat(contentEl, 'div', { cls: 'form-button-group' })
-    buttonGroup.classList.add('confirm-button-group')
+    let cancelButton: HTMLButtonElement | undefined
+    let confirmButton: HTMLButtonElement | undefined
+    createModalFooter(contentEl, [
+      ...(this.hideCancel
+        ? []
+        : [
+            {
+              text: this.cancelText,
+              role: 'cancel' as const,
+              ref: (button: HTMLButtonElement) => {
+                cancelButton = button
+              },
+              onClick: () => {
+                this.closeWith(false)
+              },
+            },
+          ]),
+      {
+        text: this.confirmText,
+        role: this.destructive ? ('danger' as const) : ('primary' as const),
+        ref: (button: HTMLButtonElement) => {
+          confirmButton = button
+        },
+        onClick: () => {
+          this.closeWith(true)
+        },
+      },
+    ])
 
-    const cancelButton = createElCompat(buttonGroup, 'button', {
-      type: 'button',
-      cls: ['form-button', 'cancel'],
-      text: this.cancelText,
-    })
-    cancelButton.addEventListener('click', () => {
-      this.closeWith(false)
-    })
-
-    const confirmButton = createElCompat(buttonGroup, 'button', {
-      type: 'button',
-      cls: ['form-button', this.destructive ? 'danger' : 'create'],
-      text: this.confirmText,
-    })
-    confirmButton.addEventListener('click', () => {
-      this.closeWith(true)
-    })
-
-    const defaultButton = this.destructive ? cancelButton : confirmButton
-    defaultButton.focus()
+    // A destructive dialog opens with cancel focused, so Enter does not carry
+    // out the deletion by reflex.
+    const defaultButton = this.destructive ? (cancelButton ?? confirmButton) : confirmButton
+    defaultButton?.focus()
   }
 
   onClose(): void {
@@ -135,7 +113,7 @@ class ConfirmModal extends Modal {
         this.contentEl.removeChild(this.contentEl.firstChild)
       }
     }
-    this.modalEl?.classList.remove('taskchute-confirm-modal', 'taskchute-confirm-modal--destructive')
+    this.modalEl?.classList.remove('taskchute-modal', 'taskchute-modal--no-close', 'taskchute-confirm-modal', 'taskchute-confirm-modal--destructive')
   }
 
   private closeWith(result: boolean): void {
@@ -149,4 +127,15 @@ export function showConfirmModal(app: App, options: ConfirmModalOptions): Promis
     const modal = new ConfirmModal(app, options, resolve)
     modal.open()
   })
+}
+
+/**
+ * A dialog that only tells the user something. Reuses the confirm modal so the
+ * chrome stays identical, minus the cancel button there is nothing to cancel.
+ */
+export function showInfoModal(
+  app: App,
+  options: Omit<ConfirmModalOptions, 'hideCancel' | 'cancelText' | 'destructive'>,
+): Promise<void> {
+  return showConfirmModal(app, { ...options, hideCancel: true }).then(() => undefined)
 }

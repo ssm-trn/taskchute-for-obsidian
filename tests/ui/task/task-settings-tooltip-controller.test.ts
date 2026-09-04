@@ -4,8 +4,16 @@ import TaskSettingsTooltipController, {
 import TaskTimeController, {
   type TaskTimeControllerHost,
 } from '../../../src/ui/time/TaskTimeController'
-import type { TaskInstance } from '../../../src/types'
+import type { TaskData, TaskInstance } from '../../../src/types'
 import { Notice } from 'obsidian'
+import { t } from '../../../src/i18n'
+import { SectionConfigService } from '../../../src/services/SectionConfigService'
+
+/** Test overrides may supply a partial task; the runtime shape stays as written. */
+type InstanceOverrides = Omit<Partial<TaskInstance>, 'task'> & {
+  task?: Partial<TaskData>
+}
+
 
 jest.mock('obsidian', () => {
   const actual = jest.requireActual('obsidian')
@@ -16,6 +24,10 @@ jest.mock('obsidian', () => {
 })
 
 const NoticeMock = Notice as unknown as jest.Mock
+
+const setActiveDocument = (doc: Document): void => {
+  ;(globalThis as typeof globalThis & { activeDocument: Document }).activeDocument = doc
+}
 
 const ensureCreateEl = () => {
   const proto = HTMLElement.prototype as unknown as {
@@ -59,7 +71,7 @@ describe('TaskSettingsTooltipController', () => {
   })
 
   const createHost = (overrides: Partial<TaskSettingsTooltipHost> = {}): TaskSettingsTooltipHost => ({
-    tv: (_key, fallback) => fallback,
+    tv: (key, fallback, vars) => t(`taskChuteView.${key}`, fallback, vars),
     resetTaskToIdle: jest.fn().mockResolvedValue(undefined),
     showScheduledTimeEditModal: jest.fn().mockResolvedValue(undefined),
     showTaskMoveDatePicker: jest.fn(),
@@ -71,7 +83,7 @@ describe('TaskSettingsTooltipController', () => {
     ...overrides,
   })
 
-  const createInstance = (overrides: Partial<TaskInstance> = {}): TaskInstance => ({
+  const createInstance = (overrides: InstanceOverrides = {}): TaskInstance => ({
     instanceId: 'inst-1',
     state: 'running',
     task: {
@@ -81,7 +93,7 @@ describe('TaskSettingsTooltipController', () => {
       taskId: 'tc-task-sample',
     },
     ...overrides,
-  }) as TaskInstance
+  }) as unknown as TaskInstance
 
   const queryTooltipItem = (text: string): HTMLElement => {
     const tooltip = document.querySelector('.task-settings-tooltip') as HTMLElement
@@ -105,7 +117,7 @@ const createTimeController = () => {
   const saveRunningTasksState = jest.fn().mockResolvedValue(undefined)
   const removeTaskLog = jest.fn().mockResolvedValue(undefined)
   const host: TaskTimeControllerHost = {
-    tv: (_key, fallback) => fallback,
+    tv: (key, fallback, vars) => t(`taskChuteView.${key}`, fallback, vars),
     app: {
       vault: {
         getAbstractFileByPath: jest.fn(() => null),
@@ -114,7 +126,7 @@ const createTimeController = () => {
       fileManager: {
         processFrontMatter: jest.fn(async () => {}),
       },
-    },
+    } as unknown as TaskTimeControllerHost['app'],
     renderTaskList: jest.fn(),
     reloadTasksAndRestore: jest.fn().mockResolvedValue(undefined),
     getInstanceDisplayTitle: () => 'Sample task',
@@ -132,6 +144,7 @@ const createTimeController = () => {
     restartTimerService: jest.fn(),
     removeTaskLogForInstanceOnCurrentDate: removeTaskLog,
     getCurrentDate: () => new Date('2025-10-09T00:00:00Z'),
+    getSectionConfig: () => new SectionConfigService(),
   }
 
   const controller = new TaskTimeController(host)
@@ -207,6 +220,72 @@ const createTimeController = () => {
     expect(host.resetTaskToIdle).not.toHaveBeenCalled()
   })
 
+  describe('dismissal', () => {
+    function open(): { controller: TaskSettingsTooltipController; anchor: HTMLElement } {
+      const controller = new TaskSettingsTooltipController(createHost())
+      const anchor = document.createElement('button')
+      document.body.appendChild(anchor)
+      controller.show(createInstance(), anchor)
+      return { controller, anchor }
+    }
+
+    function pointerdownOn(target: EventTarget): void {
+      target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
+    }
+
+    test('the menu carries no close button -- tapping away is the way out', () => {
+      open()
+
+      const tooltip = document.querySelector('.task-settings-tooltip') as HTMLElement
+      expect(tooltip).toBeTruthy()
+      expect(tooltip.querySelector('.tooltip-close-button')).toBeNull()
+      expect(tooltip.querySelector('.tooltip-header')).toBeNull()
+    })
+
+    test('a pointer press outside closes it, one inside does not', () => {
+      open()
+
+      const tooltip = document.querySelector('.task-settings-tooltip') as HTMLElement
+      pointerdownOn(tooltip)
+      expect(document.querySelector('.task-settings-tooltip')).not.toBeNull()
+
+      pointerdownOn(document.body)
+      expect(document.querySelector('.task-settings-tooltip')).toBeNull()
+    })
+
+    test('pressing the anchor again leaves the reopen to the anchor itself', () => {
+      const { anchor } = open()
+
+      pointerdownOn(anchor)
+
+      expect(document.querySelector('.task-settings-tooltip')).not.toBeNull()
+    })
+
+    test('Escape closes it', () => {
+      open()
+
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+
+      expect(document.querySelector('.task-settings-tooltip')).toBeNull()
+    })
+
+    test('a dismissed menu leaves no document listeners behind', () => {
+      const { controller, anchor } = open()
+      const remove = jest.spyOn(document, 'removeEventListener')
+      try {
+        // Reopening tears the previous menu down rather than stacking a second
+        // set of listeners on the document.
+        controller.show(createInstance(), anchor)
+
+        expect(remove).toHaveBeenCalledWith('pointerdown', expect.any(Function))
+        expect(remove).toHaveBeenCalledWith('keydown', expect.any(Function))
+        expect(document.querySelectorAll('.task-settings-tooltip')).toHaveLength(1)
+      } finally {
+        remove.mockRestore()
+      }
+    })
+  })
+
   test('move action opens date picker and tooltip cleans up on outside click', () => {
     jest.useFakeTimers()
     const host = createHost()
@@ -278,6 +357,77 @@ const createTimeController = () => {
     })
   })
 
+  describe('recipe menu item', () => {
+    test('does not render when recipe feature is disabled', () => {
+      const showRecipeSelectModal = jest.fn()
+      const host = createHost({
+        showRecipeSelectModal,
+        isRecipeFeatureEnabled: jest.fn(() => false),
+      })
+      const controller = new TaskSettingsTooltipController(host)
+      const anchor = document.createElement('button')
+      document.body.appendChild(anchor)
+      const instance = createInstance({
+        task: {
+          path: 'Tasks/sample.md',
+          name: 'Sample task',
+          recipePath: 'TaskChute/Recipes/Gym.md',
+        },
+      })
+
+      controller.show(instance, anchor)
+
+      const tooltip = document.querySelector('.task-settings-tooltip') as HTMLElement
+      expect(tooltip.textContent).not.toMatch(/recipe/i)
+    })
+
+    test('shows set recipe when linked recipe is no longer available', () => {
+      const showRecipeSelectModal = jest.fn()
+      const host = createHost({
+        showRecipeSelectModal,
+        hasRecipeAssigned: jest.fn(() => false),
+      })
+      const controller = new TaskSettingsTooltipController(host)
+      const anchor = document.createElement('button')
+      document.body.appendChild(anchor)
+      const instance = createInstance({
+        task: {
+          path: 'Tasks/sample.md',
+          name: 'Sample task',
+          recipePath: 'TaskChute/Recipes/Missing.md',
+        },
+      })
+
+      controller.show(instance, anchor)
+
+      expect(queryTooltipItem('Set recipe')).toBeTruthy()
+      const tooltip = document.querySelector('.task-settings-tooltip') as HTMLElement
+      expect(tooltip.textContent).not.toContain('Change or remove recipe')
+    })
+
+    test('shows change recipe when linked recipe is available', () => {
+      const showRecipeSelectModal = jest.fn()
+      const host = createHost({
+        showRecipeSelectModal,
+        hasRecipeAssigned: jest.fn(() => true),
+      })
+      const controller = new TaskSettingsTooltipController(host)
+      const anchor = document.createElement('button')
+      document.body.appendChild(anchor)
+      const instance = createInstance({
+        task: {
+          path: 'Tasks/sample.md',
+          name: 'Sample task',
+          recipePath: 'TaskChute/Recipes/Gym.md',
+        },
+      })
+
+      controller.show(instance, anchor)
+
+      expect(queryTooltipItem('Change or remove recipe')).toBeTruthy()
+    })
+  })
+
   test('show replaces existing tooltip', () => {
     const host = createHost()
     const controller = new TaskSettingsTooltipController(host)
@@ -294,6 +444,77 @@ const createTimeController = () => {
     const tooltips = document.querySelectorAll('.task-settings-tooltip')
     expect(tooltips).toHaveLength(1)
     expect(host.duplicateInstance).not.toHaveBeenCalled()
+  })
+
+  test('positions tooltip using the active document window', () => {
+    const originalActiveDocument = activeDocument
+    const iframe = document.createElement('iframe')
+    document.body.appendChild(iframe)
+    const popoutDocument = iframe.contentDocument
+    const popoutWindow = iframe.contentWindow
+    if (!popoutDocument || !popoutWindow) {
+      throw new Error('iframe window unavailable')
+    }
+    Object.defineProperty(popoutWindow, 'innerWidth', { configurable: true, value: 120 })
+    Object.defineProperty(popoutWindow, 'innerHeight', { configurable: true, value: 100 })
+    const anchor = popoutDocument.createElement('button')
+    popoutDocument.body.appendChild(anchor)
+    Object.defineProperty(anchor, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({
+        top: 80,
+        right: 110,
+        bottom: 90,
+        left: 100,
+        width: 10,
+        height: 10,
+        x: 100,
+        y: 80,
+        toJSON: () => ({}),
+      } as DOMRect),
+    })
+    const rectSpy = jest.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function () {
+      if (this.classList.contains('task-settings-tooltip')) {
+        return {
+          top: 0,
+          right: 50,
+          bottom: 40,
+          left: 0,
+          width: 50,
+          height: 40,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }
+      }
+      return {
+        top: 0,
+        right: 0,
+        bottom: 0,
+        left: 0,
+        width: 0,
+        height: 0,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }
+    })
+    const host = createHost()
+    const controller = new TaskSettingsTooltipController(host)
+
+    try {
+      setActiveDocument(popoutDocument)
+      controller.show(createInstance(), anchor)
+
+      const tooltip = popoutDocument.querySelector<HTMLElement>('.task-settings-tooltip')
+      expect(tooltip?.style.getPropertyValue('--taskchute-tooltip-left')).toBe('60px')
+      expect(tooltip?.style.getPropertyValue('--taskchute-tooltip-top')).toBe('35px')
+    } finally {
+      popoutDocument.querySelector('.task-settings-tooltip')?.remove()
+      setActiveDocument(originalActiveDocument)
+      rectSpy.mockRestore()
+      iframe.remove()
+    }
   })
 
   test('reset action delegates to TaskTimeController', async () => {

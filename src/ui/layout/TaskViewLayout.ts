@@ -10,34 +10,45 @@ export interface TaskViewLayoutRenderResult {
   contentContainer: HTMLElement
   taskListContainer: HTMLElement
   taskListElement: HTMLElement
+  aiPaneContainer: HTMLElement
 }
 
 export default class TaskViewLayout {
   constructor(private readonly host: TaskViewLayoutHost) {}
 
   render(root: HTMLElement): TaskViewLayoutRenderResult {
-    const topBarContainer = root.createEl('div', { cls: 'top-bar-container' })
+    // Container-query boundary for the whole TaskChute leaf. Obsidian can
+    // split a desktop leaf without changing the browser viewport, so header
+    // responsiveness must follow this element's width rather than @media.
+    root.classList.add('taskchute-view-root')
+    const topBarContainer = root.createDiv( { cls: 'top-bar-container' })
     this.host.renderHeader(topBarContainer)
 
-    const mainContainer = root.createEl('div', {
+    const mainContainer = root.createDiv( {
       cls: 'taskchute-container',
     })
 
-    const contentContainer = mainContainer.createEl('div', {
+    const contentContainer = mainContainer.createDiv( {
       cls: 'main-container',
     })
 
     this.host.createNavigation(contentContainer)
 
-    const taskListContainer = contentContainer.createEl('div', {
+    const taskListContainer = contentContainer.createDiv( {
       cls: 'task-list-container',
     })
 
-    const taskListElement = taskListContainer.createEl('div', {
+    const taskListElement = taskListContainer.createDiv( {
       cls: 'task-list',
     })
 
     this.host.registerTaskListElement(taskListElement)
+
+    // Always present; stays empty (and invisible) while the AI Task feature
+    // is disabled. AiRunPaneController mounts into it when enabled.
+    const aiPaneContainer = contentContainer.createDiv( {
+      cls: 'ai-pane-container',
+    })
 
     return {
       topBarContainer,
@@ -45,6 +56,7 @@ export default class TaskViewLayout {
       contentContainer,
       taskListContainer,
       taskListElement,
+      aiPaneContainer,
     }
   }
 }

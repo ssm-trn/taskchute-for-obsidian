@@ -1,6 +1,7 @@
 import { Notice, TFile } from 'obsidian'
 import { TaskData, TaskInstance, TaskChutePluginLike, ProjectBoardStatus } from '../../types'
 import ProjectSettingsModal from '../modals/ProjectSettingsModal'
+import { listFilesInFolder } from '../../utils/vaultFiles'
 
 export interface ProjectControllerHost {
   app: TaskChutePluginLike['app']
@@ -127,12 +128,7 @@ export default class ProjectController {
     const projectFolderPath = this.host.plugin.pathManager.getProjectFolderPath()
     if (!projectFolderPath) return []
 
-    const prefix = projectFolderPath.endsWith('/')
-      ? projectFolderPath
-      : `${projectFolderPath}/`
-
-    const files = this.host.app.vault.getMarkdownFiles()
-    const inScope = files.filter((file) => file.path.startsWith(prefix))
+    const inScope = listFilesInFolder(this.host.app, projectFolderPath, { markdownOnly: true })
 
     const filtered = inScope.filter((file) => {
       const cache = this.host.app.metadataCache.getFileCache(file)
@@ -211,20 +207,20 @@ export default class ProjectController {
         displayName = inst.task.projectTitle || this.host.tv('project.none', 'No project')
       }
 
-      const projectButton = projectDisplay.createEl('span', {
+      const projectButton = projectDisplay.createSpan( {
         cls: 'taskchute-project-button',
         attr: {
           title: this.host.tv('project.tooltipAssigned', 'Project: {title}', { title: displayName }),
         },
       })
-      projectButton.createEl('span', { cls: 'taskchute-project-icon', text: '📁' })
-      projectButton.createEl('span', { cls: 'taskchute-project-name', text: displayName })
+      projectButton.createSpan( { cls: 'taskchute-project-icon', text: '📁' })
+      projectButton.createSpan( { cls: 'taskchute-project-name', text: displayName })
       projectButton.addEventListener('click', (event) => {
         event.stopPropagation()
         this.showUnifiedProjectModal(inst)
       })
 
-      const externalLink = projectDisplay.createEl('span', {
+      const externalLink = projectDisplay.createSpan( {
         cls: 'taskchute-external-link',
         text: '🔗',
         attr: { title: this.host.tv('project.openNote', 'Open project note') },
@@ -239,7 +235,7 @@ export default class ProjectController {
       })
     } else {
       const placeholderLabel = this.host.tv('project.clickToSet', 'Click to set project')
-      const placeholder = projectDisplay.createEl('span', {
+      const placeholder = projectDisplay.createSpan( {
         cls: 'taskchute-project-placeholder',
         text: placeholderLabel,
         attr: { title: placeholderLabel },

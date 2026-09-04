@@ -1,3 +1,4 @@
+import { Platform } from 'obsidian'
 import TaskHeaderController, {
   TaskHeaderControllerHost,
   TaskHeaderControllerDependencies,
@@ -21,8 +22,7 @@ jest.mock('../../../src/i18n', () => {
 
 describe('TaskHeaderController', () => {
   const attachCreateEl = (target: HTMLElement) => {
-    const typed = target as HTMLElement & { createEl?: typeof attachCreateEl }
-    typed.createEl = function (this: HTMLElement, tag: string, options: Record<string, unknown> = {}) {
+    target.createEl = (function (this: HTMLElement, tag: string, options: Record<string, unknown> = {}) {
       const el = document.createElement(tag)
       if (options.cls) {
         el.className = options.cls as string
@@ -38,7 +38,7 @@ describe('TaskHeaderController', () => {
       attachCreateEl(el)
       this.appendChild(el)
       return el
-    }
+    }) as unknown as HTMLElement['createEl']
   }
 
   const createHost = (overrides: Partial<TaskHeaderControllerHost> = {}): TaskHeaderControllerHost => {
@@ -105,7 +105,7 @@ describe('TaskHeaderController', () => {
           commands: { 'terminal:open-terminal.integrated.root': {} },
           executeCommandById: executeCommand,
         },
-      },
+      } as unknown as TaskHeaderControllerHost['app'],
     })
     const controller = new TaskHeaderController(host)
     const container = document.createElement('div')
@@ -119,6 +119,32 @@ describe('TaskHeaderController', () => {
     const robotButton = container.querySelector('.robot-terminal-button') as HTMLButtonElement
     robotButton.dispatchEvent(new Event('click', { bubbles: true }))
     expect(executeCommand).toHaveBeenCalledWith('terminal:open-terminal.integrated.root')
+  })
+
+  /**
+   * The setting is synced, so a vault switched on from a desktop reaches an
+   * iPad with the flag set — where the Terminal plugin cannot be installed and
+   * the button could only ever report it as missing.
+   */
+  test('omits the robot button on mobile even with the setting on', () => {
+    Platform.isDesktop = false
+    Platform.isMobile = true
+    try {
+      const host = createHost({
+        plugin: { settings: { aiRobotButtonEnabled: true } } as TaskHeaderControllerHost['plugin'],
+      })
+      const controller = new TaskHeaderController(host)
+      const container = document.createElement('div')
+      attachCreateEl(container)
+
+      controller.render(container)
+
+      expect(container.querySelector('.robot-terminal-button')).toBeNull()
+      expect(container.querySelector('.add-task-button')).toBeTruthy()
+    } finally {
+      Platform.isDesktop = true
+      Platform.isMobile = false
+    }
   })
 
   test('calendar selection updates current date and triggers reload', async () => {
@@ -146,10 +172,43 @@ describe('TaskHeaderController', () => {
     calendarButton.dispatchEvent(new Event('click'))
 
     expect(capturedSelect).toBeTruthy()
-    await capturedSelect?.('2025-10-11')
+    await (capturedSelect as ((isoDate: string) => Promise<void> | void) | null)?.('2025-10-11')
     expect(setCurrentDate).toHaveBeenCalled()
     expect(reloadSpy).toHaveBeenCalled()
 
-    capturedClose?.()
+    ;(capturedClose as (() => void) | null)?.()
+  })
+
+  test('the date label opens the calendar, by click and by keyboard', () => {
+    const host = createHost()
+    const open = jest.fn()
+    const anchors: HTMLElement[] = []
+    const dependencies: TaskHeaderControllerDependencies = {
+      createCalendar: (options) => {
+        anchors.push(options.anchor)
+        return { open, close: jest.fn() }
+      },
+    }
+    const controller = new TaskHeaderController(host, dependencies)
+    const container = document.createElement('div')
+    attachCreateEl(container)
+
+    controller.render(container)
+    const label = container.querySelector('.date-nav-label') as HTMLElement
+    const calendarButton = container.querySelector('.calendar-btn') as HTMLElement
+
+    expect(label.getAttribute('role')).toBe('button')
+    expect(label.getAttribute('tabindex')).toBe('0')
+
+    label.dispatchEvent(new Event('click'))
+    label.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+    label.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }))
+
+    // Twice, not three times: an unrelated key is left alone.
+    expect(open).toHaveBeenCalledTimes(2)
+
+    // The popup hangs off the glyph either way, so it lands in the same place
+    // whichever of the two the user reached for.
+    expect(anchors).toEqual([calendarButton, calendarButton])
   })
 })

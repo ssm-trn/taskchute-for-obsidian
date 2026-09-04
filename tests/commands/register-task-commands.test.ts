@@ -2,6 +2,10 @@ import { createCommandRegistrar } from '../../src/commands/registerTaskCommands'
 import type { CommandHost, ViewActions } from '../../src/types/Commands'
 import type { Command } from 'obsidian'
 
+const setActiveDocument = (doc: Document): void => {
+  ;(globalThis as typeof globalThis & { activeDocument: Document }).activeDocument = doc
+}
+
 describe('registerTaskCommands checkCallback', () => {
   const createMocks = () => {
     const registeredCommands: Record<string, Command> = {}
@@ -71,13 +75,13 @@ describe('registerTaskCommands checkCallback', () => {
       expect(check(true)).toBe(false)
     })
 
-    test('checking=true: returns true even when task-modal-overlay is present', () => {
+    test('checking=true: returns true even when a plugin modal is open', () => {
       const { host, view, registeredCommands } = createMocks()
       const registrar = createCommandRegistrar(host, view)
       registrar.initialize()
 
       const overlay = document.createElement('div')
-      overlay.classList.add('task-modal-overlay')
+      overlay.classList.add('modal', 'taskchute-modal')
       document.body.appendChild(overlay)
 
       const check = getCheckCallback(registeredCommands, commandId)
@@ -93,7 +97,7 @@ describe('registerTaskCommands checkCallback', () => {
       const result = check(false)
 
       expect(result).toBe(true)
-      expect((view as Record<string, jest.Mock>)[triggerMethod]).toHaveBeenCalled()
+      expect((view as unknown as Record<string, jest.Mock>)[triggerMethod]).toHaveBeenCalled()
     })
 
     test('checking=false: does not execute when view is not active', () => {
@@ -106,7 +110,7 @@ describe('registerTaskCommands checkCallback', () => {
       const result = check(false)
 
       expect(result).toBe(false)
-      expect((view as Record<string, jest.Mock>)[triggerMethod]).not.toHaveBeenCalled()
+      expect((view as unknown as Record<string, jest.Mock>)[triggerMethod]).not.toHaveBeenCalled()
     })
 
     test('checking=false: does not execute when input element is focused', () => {
@@ -122,7 +126,37 @@ describe('registerTaskCommands checkCallback', () => {
       const result = check(false)
 
       expect(result).toBe(false)
-      expect((view as Record<string, jest.Mock>)[triggerMethod]).not.toHaveBeenCalled()
+      expect((view as unknown as Record<string, jest.Mock>)[triggerMethod]).not.toHaveBeenCalled()
+    })
+
+    test('checking=false: does not execute when popout document input is focused', () => {
+      const originalActiveDocument = activeDocument
+      const iframe = document.createElement('iframe')
+      document.body.appendChild(iframe)
+      const popoutDocument = iframe.contentDocument
+      if (!popoutDocument) {
+        throw new Error('iframe document unavailable')
+      }
+      const popoutInput = popoutDocument.createElement('input')
+      popoutDocument.body.appendChild(popoutInput)
+      popoutInput.focus()
+
+      const { host, view, registeredCommands } = createMocks()
+      const registrar = createCommandRegistrar(host, view)
+      registrar.initialize()
+
+      try {
+        setActiveDocument(popoutDocument)
+        const check = getCheckCallback(registeredCommands, commandId)
+        const result = check(false)
+
+        expect(popoutInput instanceof HTMLElement).toBe(false)
+        expect(result).toBe(false)
+        expect((view as unknown as Record<string, jest.Mock>)[triggerMethod]).not.toHaveBeenCalled()
+      } finally {
+        setActiveDocument(originalActiveDocument)
+        iframe.remove()
+      }
     })
 
     test('checking=false: does not execute when contenteditable element is focused', () => {
@@ -139,7 +173,7 @@ describe('registerTaskCommands checkCallback', () => {
         const result = check(false)
 
         expect(result).toBe(false)
-        expect((view as Record<string, jest.Mock>)[triggerMethod]).not.toHaveBeenCalled()
+        expect((view as unknown as Record<string, jest.Mock>)[triggerMethod]).not.toHaveBeenCalled()
       } finally {
         activeElementSpy.mockRestore()
       }
@@ -158,7 +192,7 @@ describe('registerTaskCommands checkCallback', () => {
       const result = check(false)
 
       expect(result).toBe(false)
-      expect((view as Record<string, jest.Mock>)[triggerMethod]).not.toHaveBeenCalled()
+      expect((view as unknown as Record<string, jest.Mock>)[triggerMethod]).not.toHaveBeenCalled()
     })
 
     test('checking=false: executes when only command palette modal is present', () => {
@@ -174,7 +208,7 @@ describe('registerTaskCommands checkCallback', () => {
       const result = check(false)
 
       expect(result).toBe(true)
-      expect((view as Record<string, jest.Mock>)[triggerMethod]).toHaveBeenCalled()
+      expect((view as unknown as Record<string, jest.Mock>)[triggerMethod]).toHaveBeenCalled()
     })
 
     test('checking=false: does not execute when command palette and another modal are present', () => {
@@ -194,23 +228,23 @@ describe('registerTaskCommands checkCallback', () => {
       const result = check(false)
 
       expect(result).toBe(false)
-      expect((view as Record<string, jest.Mock>)[triggerMethod]).not.toHaveBeenCalled()
+      expect((view as unknown as Record<string, jest.Mock>)[triggerMethod]).not.toHaveBeenCalled()
     })
 
-    test('checking=false: does not execute when task-modal-overlay is present', () => {
+    test('checking=false: does not execute when a plugin modal is open', () => {
       const { host, view, registeredCommands } = createMocks()
       const registrar = createCommandRegistrar(host, view)
       registrar.initialize()
 
       const overlay = document.createElement('div')
-      overlay.classList.add('task-modal-overlay')
+      overlay.classList.add('modal', 'taskchute-modal')
       document.body.appendChild(overlay)
 
       const check = getCheckCallback(registeredCommands, commandId)
       const result = check(false)
 
       expect(result).toBe(false)
-      expect((view as Record<string, jest.Mock>)[triggerMethod]).not.toHaveBeenCalled()
+      expect((view as unknown as Record<string, jest.Mock>)[triggerMethod]).not.toHaveBeenCalled()
     })
   })
 

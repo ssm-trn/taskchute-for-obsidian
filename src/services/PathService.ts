@@ -1,11 +1,19 @@
-import { Plugin, normalizePath } from 'obsidian';
+import { Plugin, normalizePath } from 'obsidian'
+;
 import { TaskChuteSettings } from '../types';
 import { t } from '../i18n';
 
-export class PathService {
-  private plugin: Plugin & { settings: TaskChuteSettings };
+// Obsidian 1.13 declares `settings?: unknown` on Plugin and asks subclasses to
+// give it a concrete type. Omitting it rather than intersecting keeps `.settings`
+// resolving to ours; see TaskChutePlugin in ../types.
+type PluginWithTaskChuteSettings = Omit<Plugin, "settings"> & {
+  settings: TaskChuteSettings;
+};
 
-  constructor(plugin: Plugin & { settings: TaskChuteSettings }) {
+export class PathService {
+  private plugin: PluginWithTaskChuteSettings;
+
+  constructor(plugin: PluginWithTaskChuteSettings) {
     this.plugin = plugin;
   }
 
@@ -18,7 +26,13 @@ export class PathService {
   };
 
   static GROUP = 'TaskChute' as const;
-  static SUBDIR = { task: 'Task', log: 'Log', review: 'Review' } as const;
+  static SUBDIR = {
+    task: 'Task',
+    log: 'Log',
+    review: 'Review',
+    recipe: 'Recipes',
+    aiLogs: 'AI/Logs',
+  } as const;
 
   private resolveBase(): string {
     const mode = this.plugin.settings.locationMode ?? 'vaultRoot';
@@ -55,6 +69,22 @@ export class PathService {
   getReviewDataPath(): string {
     const base = this.resolveBase();
     return this.join(base, PathService.GROUP, PathService.SUBDIR.review);
+  }
+
+  getRecipeFolderPath(): string {
+    const base = this.resolveBase();
+    return this.join(base, PathService.GROUP, PathService.SUBDIR.recipe);
+  }
+
+  // AI run log notes live under <base>/TaskChute/AI/Logs/YYYY-MM.
+  // Folders are created lazily by AiTaskLogWriter (not in ensureRequiredFolders).
+  getAiLogsPath(): string {
+    const base = this.resolveBase();
+    return this.join(base, PathService.GROUP, PathService.SUBDIR.aiLogs);
+  }
+
+  getAiLogsMonthPath(yearMonth: string): string {
+    return normalizePath(`${this.getAiLogsPath()}/${yearMonth}`);
   }
 
   getLogYearPath(year: number | string): string {

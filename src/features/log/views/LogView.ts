@@ -26,6 +26,7 @@ interface TaskChuteViewLike {
   currentDate?: Date;
   containerEl?: HTMLElement;
   loadTasks(): Promise<void>;
+  reloadTasksAndRestore?(): Promise<void>;
   updateDateLabel?(element: Element): void;
 }
 
@@ -67,10 +68,18 @@ export class LogView {
   private dayDetailCache = new Map<string, HeatmapDayDetail>()
   private dayDetailContainer: HTMLElement | null = null
   private selectedDateKey: string | null = null
+  private readonly onRequestClose?: () => void
 
-  constructor(plugin: LogPlugin, container: HTMLElement) {
+  /**
+   * `onRequestClose` lets the view dismiss whatever is hosting it — navigating
+   * to a date or opening the restore dialog both close the log first. The view
+   * used to reach out and delete the overlay element itself, which only worked
+   * while that overlay was a plain div.
+   */
+  constructor(plugin: LogPlugin, container: HTMLElement, onRequestClose?: () => void) {
     this.plugin = plugin
     this.container = container
+    this.onRequestClose = onRequestClose
     this.currentYear = new Date().getFullYear()
     this.heatmapService = new HeatmapService({
       app: plugin.app,
@@ -113,9 +122,9 @@ export class LogView {
     this.selectedDateKey = null
     this.dayDetailContainer = null
 
-    const loading = this.container.createEl('div', {
+    const loading = this.container.createDiv( {
       cls: 'heatmap-loading',
-      text: this.tv('header.loading', 'データを読み込み中...'),
+      text: this.tv('header.loading', 'Loading data...'),
     })
 
     try {
@@ -131,7 +140,7 @@ export class LogView {
       console.error('Failed to render heatmap', error)
       loading.remove()
       new Notice(
-        this.tv('notices.loadFailure', `${this.currentYear}年のデータ読み込みに失敗しました`, {
+        this.tv('notices.loadFailure', "Failed to load data for {year}", {
           year: this.currentYear,
         }),
       )
@@ -140,20 +149,20 @@ export class LogView {
   }
 
   private createHeader(): void {
-    const header = this.container.createEl('div', { cls: 'taskchute-log-header' })
+    const header = this.container.createDiv( { cls: 'taskchute-log-header' })
     header.createEl('h2', {
-      text: this.tv('header.title', 'タスク実行ログ'),
+      text: this.tv('header.title', 'Task execution log'),
       cls: 'log-title',
     });
 
-    const controls = header.createEl('div', { cls: 'log-controls' })
+    const controls = header.createDiv( { cls: 'log-controls' })
     const yearSelector = controls.createEl('select', { cls: 'year-selector' })
     const currentYear = new Date().getFullYear()
 
     for (let year = currentYear + 1; year >= 2020; year -= 1) {
       const option = yearSelector.createEl('option', {
         value: String(year),
-        text: this.tv('labels.yearOption', `${year}年`, { year }),
+        text: this.tv('labels.yearOption', "{year}", { year }),
       })
       if (year === this.currentYear) {
         option.selected = true
@@ -162,9 +171,9 @@ export class LogView {
 
     const restoreButton = controls.createEl('button', {
       cls: 'restore-button',
-      text: this.tv('header.restoreButton', '🔄 データを復元'),
+      text: this.tv('header.restoreButton', '🔄 Restore data'),
       attr: {
-        title: this.tv('header.restoreTooltip', 'バックアップからログデータを復元'),
+        title: this.tv('header.restoreTooltip', 'Restore log data from backup'),
       },
     })
 
@@ -177,7 +186,7 @@ export class LogView {
         const target = event.currentTarget as HTMLSelectElement
         this.currentYear = Number.parseInt(target.value, 10)
         await this.reloadCurrentYear(
-          this.tv('header.loading', 'データを読み込み中...'),
+          this.tv('header.loading', 'Loading data...'),
           false,
         )
       })()
@@ -209,7 +218,7 @@ export class LogView {
     this.selectedDateKey = null
     this.dayDetailContainer = null
 
-    const loading = this.container.createEl('div', {
+    const loading = this.container.createDiv( {
       cls: 'heatmap-loading',
       text: loadingText,
     })
@@ -219,7 +228,7 @@ export class LogView {
       this.renderHeatmap()
       if (showSuccessNotice) {
         new Notice(
-          this.tv('notices.reloadSuccess', `${this.currentYear}年のデータを更新しました`, {
+          this.tv('notices.reloadSuccess', "Updated data for {year}", {
             year: this.currentYear,
           }),
         )
@@ -228,7 +237,7 @@ export class LogView {
       console.error('Failed to reload heatmap', error)
       loading.remove()
       new Notice(
-        this.tv('notices.reloadFailure', `${this.currentYear}年のデータ読み込みに失敗しました`, {
+        this.tv('notices.reloadFailure', "Failed to load data for {year}", {
           year: this.currentYear,
         }),
       )
@@ -251,25 +260,25 @@ export class LogView {
     const existing = this.container.querySelector('.heatmap-container');
     if (existing) existing.remove();
 
-    const heatmapContainer = this.container.createEl('div', { cls: 'heatmap-container' });
-    const layout = heatmapContainer.createEl('div', {
+    const heatmapContainer = this.container.createDiv( { cls: 'heatmap-container' });
+    const layout = heatmapContainer.createDiv( {
       cls: 'heatmap-modal-body',
     });
 
-    const gridSection = layout.createEl('div', { cls: 'heatmap-grid-section' });
+    const gridSection = layout.createDiv( { cls: 'heatmap-grid-section' });
     const grid = this.createHeatmapGrid(this.heatmapData.year);
     gridSection.appendChild(grid);
 
     // Legend outside of scroll area, centered
-    const legend = layout.createEl('div', { cls: 'heatmap-legend' });
-    legend.createEl('span', { cls: 'legend-label', text: 'Less' });
-    const legendScale = legend.createEl('div', { cls: 'legend-scale' });
+    const legend = layout.createDiv( { cls: 'heatmap-legend' });
+    legend.createSpan( { cls: 'legend-label', text: this.tv('labels.heatmapLegendLess', 'Less') });
+    const legendScale = legend.createDiv( { cls: 'legend-scale' });
     for (let level = 0; level <= 4; level++) {
-      legendScale.createEl('div', { cls: 'legend-cell', attr: { 'data-level': String(level) } });
+      legendScale.createDiv( { cls: 'legend-cell', attr: { 'data-level': String(level) } });
     }
-    legend.createEl('span', { cls: 'legend-label', text: 'More' });
+    legend.createSpan( { cls: 'legend-label', text: this.tv('labels.heatmapLegendMore', 'More') });
 
-    this.dayDetailContainer = layout.createEl('div', {
+    this.dayDetailContainer = layout.createDiv( {
       cls: 'heatmap-detail-section',
     });
 
@@ -289,15 +298,15 @@ export class LogView {
     const existing = this.container.querySelector('.heatmap-container');
     if (existing) existing.remove();
 
-    const heatmapContainer = this.container.createEl('div', { cls: 'heatmap-container' });
-    const layout = heatmapContainer.createEl('div', {
+    const heatmapContainer = this.container.createDiv( { cls: 'heatmap-container' });
+    const layout = heatmapContainer.createDiv( {
       cls: 'heatmap-modal-body',
     });
 
-    const gridSection = layout.createEl('div', { cls: 'heatmap-grid-section' });
-    gridSection.createEl('div', {
+    const gridSection = layout.createDiv( { cls: 'heatmap-grid-section' });
+    gridSection.createDiv( {
       cls: 'heatmap-error',
-      text: this.tv('notices.yearUnavailable', `${year}年のデータは利用できません`, {
+      text: this.tv('notices.yearUnavailable', "No data available for {year}", {
         year,
       }),
     });
@@ -306,41 +315,41 @@ export class LogView {
 
     grid.querySelectorAll<HTMLElement>('.heatmap-cell').forEach((cell) => {
       delete cell.dataset.level;
-      cell.dataset.tooltip = this.tv('labels.tooltipNoData', 'データなし');
+      cell.dataset.tooltip = this.tv('labels.tooltipNoData', 'No data');
     });
 
     // Legend outside of scroll area, centered
-    const legend = layout.createEl('div', { cls: 'heatmap-legend' });
-    legend.createEl('span', { cls: 'legend-label', text: 'Less' });
-    const legendScale = legend.createEl('div', { cls: 'legend-scale' });
+    const legend = layout.createDiv( { cls: 'heatmap-legend' });
+    legend.createSpan( { cls: 'legend-label', text: this.tv('labels.heatmapLegendLess', 'Less') });
+    const legendScale = legend.createDiv( { cls: 'legend-scale' });
     for (let level = 0; level <= 4; level++) {
-      legendScale.createEl('div', { cls: 'legend-cell', attr: { 'data-level': String(level) } });
+      legendScale.createDiv( { cls: 'legend-cell', attr: { 'data-level': String(level) } });
     }
-    legend.createEl('span', { cls: 'legend-label', text: 'More' });
+    legend.createSpan( { cls: 'legend-label', text: this.tv('labels.heatmapLegendMore', 'More') });
 
-    this.dayDetailContainer = layout.createEl('div', {
+    this.dayDetailContainer = layout.createDiv( {
       cls: 'heatmap-detail-section',
     });
     this.renderDayDetail({ status: 'placeholder' });
   }
 
   private createHeatmapGrid(year: number): HTMLElement {
-    const container = document.createElement('div');
+    const container = createDiv();
     container.className = 'heatmap-grid-container';
 
-    const monthLabels = container.createEl('div', { cls: 'heatmap-months' });
-    const weekdayWrapper = container.createEl('div', { cls: 'heatmap-weekdays-container' });
-    const weekdayColumn = weekdayWrapper.createEl('div', { cls: 'heatmap-weekdays' });
+    const monthLabels = container.createDiv( { cls: 'heatmap-months' });
+    const weekdayWrapper = container.createDiv( { cls: 'heatmap-weekdays-container' });
+    const weekdayColumn = weekdayWrapper.createDiv( { cls: 'heatmap-weekdays' });
 
     const weekdayLabels = this.getWeekdayLabels();
     weekdayLabels.forEach((labelText, index) => {
-      const label = weekdayColumn.createEl('span', { cls: 'weekday-label' });
+      const label = weekdayColumn.createSpan( { cls: 'weekday-label' });
       if (index % 2 !== 0) {
         label.textContent = labelText;
       }
     });
 
-    const grid = weekdayWrapper.createEl('div', { cls: 'heatmap-grid' });
+    const grid = weekdayWrapper.createDiv( { cls: 'heatmap-grid' });
 
     const firstDay = new Date(year, 0, 1);
     const firstSunday = new Date(firstDay);
@@ -354,7 +363,7 @@ export class LogView {
       const dateString = this.formatDate(currentDate);
       const inYear = currentDate.getFullYear() === year;
 
-      const cell = grid.createEl('div', {
+      const cell = grid.createDiv( {
         cls: inYear ? 'heatmap-cell' : 'heatmap-cell empty',
         attr: { 'data-date': dateString },
       });
@@ -366,7 +375,7 @@ export class LogView {
           'aria-label',
           this.tv(
             'labels.openTaskListAria',
-            `${this.getAccessibleLabel(dateString)}を表示`,
+            "Open task list for {date}",
             { date: this.getAccessibleLabel(dateString) },
           ),
         );
@@ -374,7 +383,7 @@ export class LogView {
         this.addCellEventListeners(cell, dateString);
         const monthIndex = currentDate.getMonth();
         if (monthIndex !== lastMonthIndex) {
-          const monthLabel = monthLabels.createEl('span', {
+          const monthLabel = monthLabels.createSpan( {
             cls: 'month-label',
             text: MONTH_LABELS[monthIndex],
           });
@@ -422,11 +431,11 @@ export class LogView {
         cell.dataset.tooltip = this.createTooltipText(dateKey, stats);
       }
       if (index < entries.length) {
-        requestAnimationFrame(processBatch);
+        window.requestAnimationFrame(processBatch);
       }
     };
 
-    requestAnimationFrame(processBatch);
+    window.requestAnimationFrame(processBatch);
   }
 
   private async initializeDefaultSelection(): Promise<void> {
@@ -525,38 +534,38 @@ export class LogView {
 
     switch (state.status) {
       case 'placeholder':
-        this.dayDetailContainer.createEl('div', {
+        this.dayDetailContainer.createDiv( {
           cls: 'heatmap-detail-placeholder',
-          text: this.tv('labels.selectDate', '日付を選択してください'),
+          text: this.tv('labels.selectDate', 'Select a date'),
         });
         break;
       case 'loading':
-        this.dayDetailContainer.createEl('div', {
+        this.dayDetailContainer.createDiv( {
           cls: 'heatmap-detail-loading',
-          text: this.tv('labels.loadingDate', `${state.dateKey} のデータを読み込み中...`, {
+          text: this.tv('labels.loadingDate', "Loading data for {date}...", {
             date: state.dateKey,
           }),
         });
         break;
       case 'future':
-        this.dayDetailContainer.createEl('div', {
+        this.dayDetailContainer.createDiv( {
           cls: 'heatmap-detail-placeholder',
-          text: this.tv('labels.futureDate', '未来の日付です。記録はまだありません。'),
+          text: this.tv('labels.futureDate', 'This is a future date. No records yet.'),
         });
         break;
       case 'error':
-        this.dayDetailContainer.createEl('div', {
+        this.dayDetailContainer.createDiv( {
           cls: 'heatmap-detail-error',
-          text: this.tv('notices.loadFailedGeneric', 'データの読み込みに失敗しました。'),
+          text: this.tv('notices.loadFailedGeneric', 'Failed to load data.'),
         });
         break;
       case 'success':
         this.renderDayDetailContent(state.detail);
         break;
       default:
-        this.dayDetailContainer.createEl('div', {
+        this.dayDetailContainer.createDiv( {
           cls: 'heatmap-detail-placeholder',
-          text: this.tv('labels.selectDatePrompt', '日付を選択してください'),
+          text: this.tv('labels.selectDatePrompt', 'Select a date'),
         });
     }
   }
@@ -564,11 +573,11 @@ export class LogView {
   private renderDayDetailContent(detail: HeatmapDayDetail): void {
     if (!this.dayDetailContainer) return;
 
-    const header = this.dayDetailContainer.createEl('div', {
+    const header = this.dayDetailContainer.createDiv( {
       cls: 'heatmap-detail-header',
     });
 
-    const heading = header.createEl('div', { cls: 'heatmap-detail-heading' });
+    const heading = header.createDiv( { cls: 'heatmap-detail-heading' });
     heading.createEl('h3', {
       cls: 'heatmap-detail-date',
       text: this.formatHeaderDate(detail.date),
@@ -576,11 +585,11 @@ export class LogView {
 
     const openButton = heading.createEl('button', {
       cls: 'heatmap-detail-open-button',
-      text: this.tv('labels.openTaskList', '↗︎ 開く'),
+      text: this.tv('labels.openTaskList', 'Open ↗'),
       attr: {
         'aria-label': this.tv(
           'labels.openTaskListAria',
-          `${this.getAccessibleLabel(detail.date)}のタスク一覧を開く`,
+          "Open task list for {date}",
           { date: this.getAccessibleLabel(detail.date) },
         ),
       },
@@ -589,24 +598,24 @@ export class LogView {
       void this.navigateToDate(detail.date);
     });
 
-    const summary = this.dayDetailContainer.createEl('div', {
+    const summary = this.dayDetailContainer.createDiv( {
       cls: 'heatmap-detail-summary',
     });
 
     this.createSummaryItem(
       summary,
-      this.tv('labels.totalTasks', '総タスク'),
+      this.tv('labels.totalTasks', 'Total tasks'),
       String(detail.summary.totalTasks),
     );
     this.createSummaryItem(
       summary,
-      this.tv('labels.completedTasks', '完了'),
+      this.tv('labels.completedTasks', 'Completed'),
       String(detail.summary.completedTasks),
     );
     if (detail.executions.length === 0) {
-      this.dayDetailContainer.createEl('div', {
+      this.dayDetailContainer.createDiv( {
         cls: 'heatmap-detail-empty',
-        text: this.tv('labels.noEntries', 'この日に記録された実行ログはありません。'),
+        text: this.tv('labels.noEntries', 'No execution logs recorded for this day.'),
       });
       return;
     }
@@ -618,14 +627,14 @@ export class LogView {
     const headerRow = thead.createEl('tr');
     const columns: Array<{ label: string; cls?: string }> = [
       {
-        label: this.tv('labels.tableHeaders.taskNameWithCount', `タスク名 (${detail.executions.length})`, {
+        label: this.tv('labels.tableHeaders.taskNameWithCount', "Task name ({count})", {
           count: detail.executions.length,
         }),
       },
-      { label: this.tv('labels.tableHeaders.executionTime', '実行時間') },
-      { label: this.tv('labels.tableHeaders.focus', '集中度'), cls: 'heatmap-col-focus' },
-      { label: this.tv('labels.tableHeaders.energy', '元気度'), cls: 'heatmap-col-energy' },
-      { label: this.tv('labels.tableHeaders.comment', 'コメント') },
+      { label: this.tv('labels.tableHeaders.executionTime', 'Execution time') },
+      { label: this.tv('labels.tableHeaders.focus', 'Focus'), cls: 'heatmap-col-focus' },
+      { label: this.tv('labels.tableHeaders.energy', 'Energy'), cls: 'heatmap-col-energy' },
+      { label: this.tv('labels.tableHeaders.comment', 'Comment') },
     ];
     columns.forEach((col) => {
       headerRow.createEl('th', { text: col.label, cls: col.cls, attr: { scope: 'col' } });
@@ -636,14 +645,14 @@ export class LogView {
       const row = tbody.createEl('tr');
 
       const nameCell = row.createEl('td', { cls: 'heatmap-detail-name' });
-      const titleRow = nameCell.createEl('div', {
+      const titleRow = nameCell.createDiv( {
         cls: 'heatmap-detail-title-row',
       });
-      titleRow.createEl('span', {
+      titleRow.createSpan( {
         cls: 'heatmap-detail-status',
         text: entry.isCompleted ? '✅' : '⬜️',
       });
-      titleRow.createEl('span', {
+      titleRow.createSpan( {
         cls: 'heatmap-detail-title',
         text: entry.title,
       });
@@ -673,9 +682,9 @@ export class LogView {
   }
 
   private createSummaryItem(parent: HTMLElement, label: string, value: string): void {
-    const item = parent.createEl('div', { cls: 'heatmap-summary-item' });
-    item.createEl('span', { cls: 'heatmap-summary-label', text: label });
-    item.createEl('span', { cls: 'heatmap-summary-value', text: value });
+    const item = parent.createDiv( { cls: 'heatmap-summary-item' });
+    item.createSpan( { cls: 'heatmap-summary-label', text: label });
+    item.createSpan( { cls: 'heatmap-summary-value', text: value });
   }
 
   private formatHeaderDate(dateKey: string): string {
@@ -703,7 +712,7 @@ export class LogView {
 
   private formatMinutesValue(totalMinutes: number): string {
     if (!Number.isFinite(totalMinutes) || totalMinutes <= 0) {
-      return this.tv('durations.zeroMinutes', '0分');
+      return this.tv('durations.zeroMinutes', '0 minutes');
     }
     const minutes = Math.round(totalMinutes);
     const hours = Math.floor(minutes / 60);
@@ -733,7 +742,7 @@ export class LogView {
 
   private formatDuration(durationSec: number | undefined): string {
     if (!durationSec || durationSec <= 0) {
-      return this.tv('durations.lessThanMinute', '1分未満');
+      return this.tv('durations.lessThanMinute', 'Under 1 minute');
     }
     const minutes = Math.max(1, Math.round(durationSec / 60));
     const hours = Math.floor(minutes / 60);
@@ -810,7 +819,7 @@ export class LogView {
     });
 
     if (!stats || stats.totalTasks === 0) {
-      return this.tv('summaries.noTasks', `${formatted}\nタスクなし`, {
+      return this.tv('summaries.noTasks', "{formatted}\nNo tasks", {
         formatted,
       });
     }
@@ -818,7 +827,7 @@ export class LogView {
     const rate = Math.round((stats.completionRate ?? 0) * 100);
     return this.tv(
       'summaries.stats',
-      `${formatted}\n総タスク: ${stats.totalTasks}\n完了: ${stats.completedTasks}\n先送り: ${stats.procrastinatedTasks}\n完了率: ${rate}%`,
+      "{formatted}\nTotal tasks: {total}\nCompleted: {completed}\nDeferred: {deferred}\nCompletion rate: {rate}%",
       {
         formatted,
         total: stats.totalTasks,
@@ -831,16 +840,16 @@ export class LogView {
 
   private formatHoursMinutes(hours: number, minutes: number): string {
     if (minutes > 0) {
-      return this.tv('durations.hoursAndMinutes', `${hours}時間${minutes}分`, {
+      return this.tv('durations.hoursAndMinutes', "{hours}h {minutes}m", {
         hours,
         minutes,
       });
     }
-    return this.tv('durations.hoursOnly', `${hours}時間`, { hours });
+    return this.tv('durations.hoursOnly', "{hours}h", { hours });
   }
 
   private formatMinutesOnly(minutes: number): string {
-    return this.tv('durations.minutesOnly', `${minutes}分`, { minutes });
+    return this.tv('durations.minutesOnly', "{minutes}m", { minutes });
   }
 
   private addCellEventListeners(cell: HTMLElement, dateKey: string): void {
@@ -879,7 +888,7 @@ export class LogView {
     const tooltipText = cell.dataset.tooltip;
     if (!tooltipText) return;
 
-    const tooltip = document.createElement('div');
+    const tooltip = createDiv();
     tooltip.classList.add('heatmap-tooltip');
     tooltip.textContent = tooltipText;
 
@@ -930,13 +939,14 @@ export class LogView {
         }
       }
 
-      await view.loadTasks()
+      if (typeof view.reloadTasksAndRestore === 'function') {
+        await view.reloadTasksAndRestore()
+      } else {
+        await view.loadTasks()
+      }
       workspace.setActiveLeaf(leaf)
 
-      const modal = this.container.closest('.taskchute-log-modal-overlay')
-      if (modal instanceof HTMLElement) {
-        modal.remove()
-      }
+      this.onRequestClose?.()
     } catch (error) {
       console.error('Failed to navigate to date', error);
     }
@@ -950,9 +960,8 @@ export class LogView {
   }
 
   private openRestoreModal(): void {
-    // Close the parent log modal overlay first
-    const logModalOverlay = document.querySelector('.taskchute-log-modal-overlay')
-    logModalOverlay?.remove()
+    // Close the log dialog before stacking the restore dialog on top of it.
+    this.onRequestClose?.()
 
     // BackupRestoreService expects TaskChutePluginLike, but LogPlugin has compatible structure
     const restoreService = new BackupRestoreService(
@@ -968,7 +977,7 @@ export class LogView {
       {
         onRestore: async (monthKey: string, backupPath: string) => {
           await restoreService.restoreFromBackup(monthKey, backupPath)
-          new Notice(this.tv('restore.success', 'ログデータを復元しました'))
+          new Notice(this.tv('restore.success', 'Log data restored successfully'))
         },
         getPreview: async (backupPath: string, targetDate?: string) => {
           return restoreService.getBackupPreview(backupPath, targetDate)
@@ -976,7 +985,8 @@ export class LogView {
         getLatestDateInBackup: async (backupPath: string) => {
           return restoreService.getLatestDateInBackup(backupPath)
         },
-      }
+      },
+      (key, fallback, vars) => this.tv(`restore.${key}`, fallback, vars)
     )
     modal.open()
   }

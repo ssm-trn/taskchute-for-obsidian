@@ -57,7 +57,7 @@ describe('Retrospective time entry', () => {
         fileManager: {
           processFrontMatter: jest.fn(),
         },
-      },
+      } as unknown as TaskTimeControllerHost['app'],
       renderTaskList: jest.fn(),
       reloadTasksAndRestore: jest.fn().mockResolvedValue(undefined),
       getInstanceDisplayTitle: jest.fn(() => 'Sample Task'),
@@ -65,7 +65,7 @@ describe('Retrospective time entry', () => {
       executionLogService: {
         saveTaskLog: jest.fn().mockResolvedValue(undefined),
       },
-      calculateCrossDayDuration: jest.fn((start, stop) => stop.getTime() - start.getTime()),
+      calculateCrossDayDuration: jest.fn((start: Date, stop: Date) => stop.getTime() - start.getTime()),
       saveRunningTasksState: jest.fn().mockResolvedValue(undefined),
       stopInstance: jest.fn().mockResolvedValue(undefined),
       confirmStopNextDay: jest.fn().mockResolvedValue(true),
@@ -94,7 +94,6 @@ describe('Retrospective time entry', () => {
   beforeEach(() => {
     ;(Notice as unknown as jest.Mock).mockClear()
     ;(TimeEditPopup as unknown as jest.Mock).mockClear()
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
     _showMock.mockClear()
   })
@@ -118,7 +117,6 @@ describe('Retrospective time entry', () => {
 
     controller.showStartTimePopup(inst, anchor)
 
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { _showMock } = require('../../../src/ui/time/TimeEditPopup')
     expect(_showMock).toHaveBeenCalledTimes(1)
     const options = _showMock.mock.calls[0][0]
@@ -129,7 +127,8 @@ describe('Retrospective time entry', () => {
   })
 
   test('transitionToRunningWithStart accepts idle state', async () => {
-    const host = createHost()
+    const onInstanceStarted = jest.fn(async () => Promise.resolve())
+    const host = { ...createHost(), onInstanceStarted }
     const controller = new TaskTimeController(host)
     const inst = createIdleInstance()
 
@@ -144,6 +143,7 @@ describe('Retrospective time entry', () => {
     expect(inst.startTime).toBeDefined()
     expect(inst.startTime!.getHours()).toBe(10)
     expect(inst.startTime!.getMinutes()).toBe(0)
+    expect(onInstanceStarted).toHaveBeenCalledWith(inst)
   })
 
   test('transitionToRunningWithStart skips log removal for idle', async () => {

@@ -1,8 +1,8 @@
 {
   "id": "taskchute-plus",
   "name": "TaskChute Plus",
-  "version": "1.7.0",
-  "minAppVersion": "1.6.7",
+  "version": "2.2.15",
+  "minAppVersion": "1.13.0",
   "author": "Hiroya Iizuka",
   "description": "Execute TaskChute that slots today's tasks, tracks projects, adds comments, and keeps you focused on now.",
   "isDesktopOnly": false
