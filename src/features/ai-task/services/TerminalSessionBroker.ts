@@ -12,16 +12,31 @@
 
 import type {
   AiRunExitOutcome,
+  AiTerminalFailureKind,
 } from './dispatchers/Dispatcher'
 import { Platform } from 'obsidian'
 
+import {
+  BROKER_PROTOCOL_VERSION,
+  challengeBroker,
+  UntrustedBrokerError,
+} from './BrokerProof'
+import {
+  orphanStorePath,
+  readOrphans,
+  updateOrphans,
+  type OrphanChange,
+  type OrphanRecord,
+} from './BrokerOrphanStore'
 import type { SpawnProcessRequest } from './NodeProcessGateway'
+import { listNodeExecutableCandidates } from './NodeExecutableLocator'
 import { buildTerminalBrokerSource } from './TerminalSessionBrokerSource'
+import { programPipeLoader } from './broker-source/ProgramPipeLoaderSource'
 import {
   sleepWithStableTimer,
   stableTimeoutSource,
   type StableTimeoutId,
-} from '../../../utils/stableTimer'
+} from '@/utils/stableTimer'
 
 export { buildTerminalBrokerSource } from './TerminalSessionBrokerSource'
 
@@ -60,6 +75,10 @@ interface NodeNetModuleLike {
 }
 
 interface NodeFsModuleLike {
+  constants: { X_OK: number }
+  accessSync(path: string, mode: number): void
+  statSync(path: string): { isFile(): boolean }
+  readdirSync(path: string): string[]
   readFileSync(path: string, encoding: 'utf8'): string
   lstatSync(path: string): {
     dev: number
@@ -70,10 +89,17 @@ interface NodeFsModuleLike {
     isSymbolicLink(): boolean
   }
   unlinkSync(path: string): void
+  writeFileSync(
+    path: string,
+    data: string,
+    options: { mode: number; flag: string },
+  ): void
+  renameSync(from: string, to: string): void
 }
 
 interface NodeOsModuleLike {
   tmpdir(): string
+  homedir(): string
 }
 
 interface NodePathModuleLike {
@@ -84,12 +110,25 @@ interface NodeCryptoModuleLike {
   createHash(algorithm: string): {
     update(value: string): { digest(encoding: 'hex'): string }
   }
+  createHmac(
+    algorithm: string,
+    key: string,
+  ): { update(value: string): { digest(encoding: 'hex'): string } }
   randomBytes(size: number): NodeBufferLike
 }
 
 interface NodeChildProcessLike {
+  /** Present when stdin is a pipe (the Windows launch). */
+  stdin?: {
+    on(event: 'error', listener: (error: unknown) => void): void
+    end(data: string): void
+  } | null
   unref(): void
   on(event: 'error', listener: (error: unknown) => void): void
+  on(
+    event: 'exit',
+    listener: (code: number | null, signal: string | null) => void,
+  ): void
 }
 
 interface NodeChildProcessModuleLike {
@@ -100,13 +139,13 @@ interface NodeChildProcessModuleLike {
       detached: boolean
       windowsHide: boolean
       env: Record<string, string | undefined>
-      stdio: 'ignore'
+      stdio: 'ignore' | ['pipe', 'ignore', 'ignore']
     },
   ): NodeChildProcessLike
 }
 
 interface BrokerDescriptor {
-  version: 1
+  version: 2
   port: number
   token: string
   pid: number
@@ -135,7 +174,7 @@ type BrokerClientMessage =
   | { token: string; op: 'terminate-unavailable'; sessionId: string }
   | { token: string; op: 'schedule-shutdown'; graceMs: number }
   | { token: string; op: 'cancel-deferred-shutdown' }
-  | { token: string; op: 'activate-renderer-lease' }
+  | { token: string; op: 'activate-renderer-lease'; keepShutdown?: true }
   | { token: string; op: 'shutdown' }
   ) & {
     rendererLeaseToken?: string
@@ -185,6 +224,38 @@ export interface TerminalBrokerSessionCallbacks {
    * termination completed before the ordinary attached frame was usable.
    */
   onUnavailable?(transcriptPath?: string): void
+  /**
+   * The session stopped answering and its termination is being confirmed.
+   * onUnavailable or onExit follows within the bounded confirmation window.
+   */
+  onConnectionLost?(): void
+  /** Keyboard input could not be delivered to the session. */
+  onInputDropped?(): void
+}
+
+/** This client's bookkeeping for one spawned or attached session. */
+interface SessionRecord {
+  /** Pid of the session's root process, as its broker reported it. */
+  pid?: number
+  /** The broker the session's spawn/attach frame was last written to. */
+  descriptor?: BrokerDescriptor
+  /** Input failed while the transport was reconnecting. */
+  inputLost: boolean
+  /** This outage has already been reported as dropped input. */
+  inputDropNotified: boolean
+}
+
+/** A session written off as unreachable, its termination being confirmed. */
+interface UnavailableSession {
+  callbacks: TerminalBrokerSessionCallbacks
+  /** The broker that owns it; resolved at recovery time while unknown. */
+  descriptor: BrokerDescriptor | null
+  /** Monotonic time it was first left unconfirmed. */
+  since: number
+  /** Recovery rounds that have tried it. */
+  attempts: number
+  /** Its termination was also queued on the verified data transport. */
+  queuedOnTransport?: boolean
 }
 
 interface UnavailableTerminationResult {
@@ -197,6 +268,8 @@ export interface TerminalBrokerClientOptions {
   identity: string
   /** Read lazily after BinaryLocator has merged the login-shell PATH. */
   getEnv?(): Record<string, string | undefined>
+  /** Test override for process.platform. */
+  platform?: string
   log?(level: 'warn' | 'debug', ...args: unknown[]): void
   connectTimeoutMs?: number
   startupTimeoutMs?: number
@@ -214,8 +287,33 @@ export interface TerminalBrokerClientOptions {
   unavailableRecoveryBaseMs?: number
   /** Maximum retry delay after repeated unavailable-session failures. */
   unavailableRecoveryMaxMs?: number
+  /** How long an unconfirmed termination is retried before it is given up. */
+  unavailableConfirmationGiveUpMs?: number
+  /** Attempts an unconfirmed termination gets before the window can end it. */
+  unavailableConfirmationMinAttempts?: number
+  /** Interval of the background retry for terminations given up undelivered. */
+  orphanCleanupIntervalMs?: number
+  /**
+   * Clock for the confirmation window; defaults to performance.now, which
+   * does not advance while the machine sleeps.
+   */
+  monotonicNow?(): number
+  /**
+   * Resolves once the login shell's PATH has been merged into getEnv(). Only
+   * awaited when no Node.js can be found without it.
+   */
+  prepareEnv?(): Promise<void>
+  /** Upper bound on the prepareEnv wait. */
+  prepareEnvTimeoutMs?: number
+  /** Test/embedding override for the Node.js executables to start the broker with. */
+  locateNode?(env: Record<string, string | undefined>): string[]
   /** Test/embedding override for the renderer crash-reconnect window. */
   idleTtlMs?: number
+  /**
+   * How long the broker waits for a renderer to come back after the last
+   * connection of the current lease closes (Note W in the broker source).
+   */
+  exitGraceMs?: number
   /** Deterministic renderer-lease override used by lifecycle tests. */
   rendererLeaseToken?: string
   rendererLeaseOwnerId?: string
@@ -224,7 +322,12 @@ export interface TerminalBrokerClientOptions {
   rendererLeaseActivationRetryWindowMs?: number
 }
 
-const BROKER_VERSION = 1
+// Version 2 brokers prove they hold the token before the client sends it
+// (LEV-391). Version 1 brokers cannot, so they are never trusted: their
+// descriptor is retired and a fresh broker started. A version 1 broker left
+// without clients stops itself, and its sessions, after its idle TTL.
+const BROKER_VERSION = BROKER_PROTOCOL_VERSION
+const LEGACY_BROKER_VERSION = 1
 const BROKER_CONNECT_TIMEOUT_MS = 700
 const BROKER_STARTUP_TIMEOUT_MS = 5_000
 const BROKER_RETRY_MS = 50
@@ -232,10 +335,53 @@ const BROKER_SHUTDOWN_TIMEOUT_MS = 2_500
 const BROKER_DEFERRED_SHUTDOWN_TIMEOUT_MS = 2_500
 const BROKER_DEFERRED_SHUTDOWN_MIN_MS = 100
 const BROKER_DEFERRED_SHUTDOWN_MAX_MS = 120_000
+/** Matches the app-exit grace the window asks for (AI_TASK_TERMINAL_SHUTDOWN_GRACE_MS). */
+const BROKER_EXIT_GRACE_MS = 60_000
 const BROKER_SESSION_ACK_TIMEOUT_MS = 5_000
 const BROKER_UNAVAILABLE_TERMINATION_TIMEOUT_MS = 2_500
 const BROKER_UNAVAILABLE_RECOVERY_BASE_MS = 250
 const BROKER_UNAVAILABLE_RECOVERY_MAX_MS = 30_000
+/**
+ * An unconfirmed termination used to be retried forever, and while it was,
+ * every new terminal was refused and every keystroke dropped. Past this
+ * window the session is reported unavailable and its run turns interrupted;
+ * the termination requests already written stay queued for a broker that
+ * answers later.
+ */
+const BROKER_UNAVAILABLE_CONFIRMATION_GIVE_UP_MS = 60_000
+const BROKER_ORPHAN_CLEANUP_INTERVAL_MS = 30_000
+/**
+ * Announces, on the window, that a client changed the saved pending
+ * terminations. Every client in the renderer shares that window, including
+ * those of earlier bundles a hot reload left behind. So the one holding the
+ * current lease learns about a session an older client gave up on, and an
+ * older client stops retrying one the current client has confirmed (its own
+ * lease would be refused forever, and each attempt resets the broker's idle
+ * timer).
+ */
+const ORPHANS_SAVED_EVENT = 'taskchute-plus:broker-orphans-saved'
+/**
+ * A new client announces itself on the window (LEV-398). It is the one the
+ * runtime uses from now on; an older client a terminal handle still holds
+ * gives it the pending terminations it was retrying, including changes it
+ * could not save, and stops listening, so a reload does not leave one more
+ * listening client behind each time. The detail carries data only: the older
+ * client may come from another bundle.
+ */
+const ORPHANS_CLIENT_STARTED_EVENT = 'taskchute-plus:broker-orphans-client-started'
+/**
+ * An older client that already handed its retries over gives a session it
+ * gives up on later to the newest client the same way. When no client
+ * accepts it (the newest one has shut down), it retries the session itself.
+ */
+const ORPHANS_HANDOVER_EVENT = 'taskchute-plus:broker-orphans-handover'
+const BROKER_UNAVAILABLE_CONFIRMATION_MIN_ATTEMPTS = 5
+/** A login shell normally answers in a few seconds; a hung one must not hold a terminal. */
+const BROKER_PREPARE_ENV_TIMEOUT_MS = 12_000
+/** Broker exit code for "another broker already owns the descriptor". */
+const BROKER_EXIT_DESCRIPTOR_TAKEN = 65
+const NODE_NOT_FOUND_MESSAGE =
+  'Node.js was not found. The terminal needs Node.js to run; install it and open the terminal again.'
 // A renderer crash/relaunch can take longer than the old one-minute window.
 // App/plugin shutdown still uses authenticated cleanup, so this TTL is only
 // the bounded crash-recovery window—not the normal process lifetime.
@@ -259,6 +405,24 @@ interface RendererLeaseIdentity {
   token: string
   ownerId: string
   generation: number
+}
+
+/**
+ * A request made under a lease that rotated before it reached the connection.
+ * Not a transport failure: the connection is fine (LEV-397).
+ */
+class RendererLeaseChangedError extends Error {
+  constructor() {
+    super('Terminal broker renderer lease changed before the request was sent')
+    this.name = 'RendererLeaseChangedError'
+  }
+}
+
+function sameRendererLease(
+  a: RendererLeaseIdentity,
+  b: RendererLeaseIdentity,
+): boolean {
+  return a.token === b.token && a.ownerId === b.ownerId && a.generation === b.generation
 }
 
 function isValidBrokerSessionId(sessionId: string): boolean {
@@ -318,15 +482,71 @@ function describeError(error: unknown): string {
   return String(error)
 }
 
+/** The broker could not be brought up at all; no session frame was sent. */
+export class TerminalBrokerStartError extends Error {
+  constructor(
+    readonly kind: Extract<
+      AiTerminalFailureKind,
+      'node-not-found' | 'broker-start-failed'
+    >,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'TerminalBrokerStartError'
+  }
+}
+
+function terminalFailureOf(error: unknown): AiTerminalFailureKind {
+  return error instanceof TerminalBrokerStartError
+    ? error.kind
+    : 'broker-start-failed'
+}
+
+function errorCode(error: unknown): string {
+  return error && typeof error === 'object' && 'code' in error
+    ? String((error as { code?: unknown }).code)
+    : ''
+}
+
+/** Node.js executables on this machine the broker could run on, best first. */
+export function locateNodeOnDisk(env: Record<string, string | undefined>): string[] {
+  const fs = loadFs()
+  let home = env['HOME']
+  if (!home) {
+    try {
+      home = loadOs().homedir() || undefined
+    } catch {
+      home = undefined
+    }
+  }
+  return listNodeExecutableCandidates(
+    process.platform ?? '',
+    { ...env, HOME: home },
+    {
+      isExecutableFile: (path) => {
+        try {
+          if (!fs.statSync(path).isFile()) return false
+          fs.accessSync(path, fs.constants.X_OK)
+          return true
+        } catch {
+          return false
+        }
+      },
+      listDirectory: (path) => {
+        try {
+          return fs.readdirSync(path)
+        } catch {
+          return []
+        }
+      },
+    },
+  )
+}
+
 function isConnectionRefusedError(error: unknown): boolean {
-  const code =
-    error && typeof error === 'object' && 'code' in error
-      ? String((error as { code?: unknown }).code)
-      : ''
-  const message = describeError(error)
   return (
-    code === 'ECONNREFUSED' ||
-    /(?:ECONNREFUSED|connection refused)/iu.test(message)
+    errorCode(error) === 'ECONNREFUSED' ||
+    /(?:ECONNREFUSED|connection refused)/iu.test(describeError(error))
   )
 }
 
@@ -336,6 +556,32 @@ function wait(timeoutMs: number): Promise<void> {
   // timers owned by that Window. The shared helper uses the renderer's stable
   // root window instead.
   return sleepWithStableTimer(timeoutMs)
+}
+
+/** The retries one client hands to another; plain data (see ORPHANS_CLIENT_STARTED_EVENT). */
+interface OrphanHandover {
+  descriptorPath: string
+  orphans: Array<{ sessionId: string; descriptor: BrokerDescriptor }>
+  /** Of the orphans, those not saved yet. */
+  unsavedAdds: string[]
+  /** Sessions settled whose removal was not saved yet. */
+  unsavedRemoves: string[]
+  accepted: boolean
+}
+
+function emptyOrphanHandover(descriptorPath: string): OrphanHandover {
+  return { descriptorPath, orphans: [], unsavedAdds: [], unsavedRemoves: [], accepted: false }
+}
+
+function isOrphanHandover(value: unknown): value is OrphanHandover {
+  if (!value || typeof value !== 'object') return false
+  const source = value as Record<string, unknown>
+  return (
+    typeof source.descriptorPath === 'string' &&
+    Array.isArray(source.orphans) &&
+    Array.isArray(source.unsavedAdds) &&
+    Array.isArray(source.unsavedRemoves)
+  )
 }
 
 function descriptorsEqual(
@@ -392,10 +638,58 @@ export function getTerminalBrokerDescriptorPath(identity: string): string {
 export class TerminalSessionBrokerClient {
   private readonly descriptorPath: string
   private readonly callbacks = new Map<string, TerminalBrokerSessionCallbacks>()
-  private readonly sessionPids = new Map<string, number>()
+  private readonly sessionRecords = new Map<string, SessionRecord>()
   private readonly explicitlyStoppedSessionIds = new Set<string>()
-  private readonly pendingUnavailableTerminations =
-    new Map<string, TerminalBrokerSessionCallbacks>()
+  private readonly unavailableSessions = new Map<string, UnavailableSession>()
+  /**
+   * Sessions reported unavailable whose termination no broker has confirmed,
+   * by the broker that owns them. Saved to disk; see BrokerOrphanStore and
+   * cleanUpOrphanedSessions.
+   */
+  private readonly orphanedSessions = new Map<string, BrokerDescriptor>()
+  private orphanCleanupTimer: StableTimeoutId | null = null
+  private orphanCleanupRunning = false
+  /**
+   * Changes to the saved list that could not be written yet. A sync with the
+   * file never drops an unsaved addition (it is not "confirmed elsewhere",
+   * only missing from the file), and every later save writes them again.
+   */
+  private readonly unsavedOrphanAdds = new Map<string, OrphanRecord>()
+  private readonly unsavedOrphanRemoves = new Set<string>()
+  /** A newer client in this window took over the retries. */
+  private orphansHandedOver = false
+  /** Counts handovers, so a retry round in flight stops at one. */
+  private orphanHandoverEpoch = 0
+  private readonly onOrphansSaved = (event: Event): void => {
+    if ((event as CustomEvent<unknown>).detail !== this.descriptorPath) return
+    this.adoptSavedOrphans(false)
+  }
+  private readonly onOrphanClientStarted = (event: Event): void => {
+    const detail = (event as CustomEvent<unknown>).detail
+    if (!isOrphanHandover(detail) || detail.descriptorPath !== this.descriptorPath) return
+    for (const [sessionId, descriptor] of this.orphanedSessions) {
+      detail.orphans.push({ sessionId, descriptor })
+    }
+    detail.unsavedAdds.push(...this.unsavedOrphanAdds.keys())
+    detail.unsavedRemoves.push(...this.unsavedOrphanRemoves)
+    this.orphansHandedOver = true
+    this.orphanHandoverEpoch += 1
+    this.unsavedOrphanAdds.clear()
+    this.unsavedOrphanRemoves.clear()
+    this.stopOrphanCleanup()
+  }
+  private readonly onOrphansHandedOver = (event: Event): void => {
+    const detail = (event as CustomEvent<unknown>).detail
+    if (
+      this.closing ||
+      !isOrphanHandover(detail) ||
+      detail.descriptorPath !== this.descriptorPath
+    ) {
+      return
+    }
+    this.takeOverOrphans(detail)
+    detail.accepted = true
+  }
   private readonly pendingSessionAcks = new Map<
     string,
     {
@@ -423,7 +717,10 @@ export class TerminalSessionBrokerClient {
   private reconnectAttempts = 0
   private closing = false
   private shutdownCompletion: Promise<void> | null = null
-  private unavailableDescriptor: BrokerDescriptor | null = null
+  /** A replaceBroker() in progress; new requests wait for it (LEV-405). */
+  private brokerReplacement: Promise<void> | null = null
+  /** Starts waiting for that replacement, and whether they were stopped meanwhile. */
+  private readonly startsAwaitingReplacement = new Map<string, { stopped: boolean }>()
   private unavailableRecoveryPromise: Promise<void> | null = null
   private unavailableRecoveryAttempt = 0
   /**
@@ -438,6 +735,18 @@ export class TerminalSessionBrokerClient {
    * owner intentionally released the transport.
    */
   private transportGeneration = 0
+  /** The newest size asked for each session, to resend after a lease rotation. */
+  private readonly latestResizes = new Map<string, { cols: number; rows: number }>()
+  /**
+   * Lease activations sent on the data connection, in the order the broker
+   * answers them. One that timed out keeps its place, with no one waiting,
+   * until its late answer arrives, so that answer is not taken for a newer
+   * activation's. Entries for an earlier connection are dropped.
+   */
+  private dataLeaseActivations: Array<{
+    socket: NodeSocketLike
+    answer: (() => void) | null
+  }> = []
   private rendererLeaseToken: string
   private rendererLeaseOwnerId: string
   private rendererLeaseGeneration: number
@@ -460,6 +769,27 @@ export class TerminalSessionBrokerClient {
       (options.rendererLeaseGeneration ?? 0) >= 1
         ? (options.rendererLeaseGeneration as number)
         : 1
+    try {
+      const handover = emptyOrphanHandover(this.descriptorPath)
+      window.dispatchEvent(new CustomEvent(ORPHANS_CLIENT_STARTED_EVENT, { detail: handover }))
+      // Before the file: a handed-over record of another broker is not
+      // dropped as unreachable below.
+      this.takeOverOrphans(handover)
+    } catch {
+      // No window.
+    }
+    this.adoptSavedOrphans(true)
+    this.followOrphansInWindow()
+  }
+
+  private followOrphansInWindow(): void {
+    try {
+      window.addEventListener(ORPHANS_SAVED_EVENT, this.onOrphansSaved)
+      window.addEventListener(ORPHANS_CLIENT_STARTED_EVENT, this.onOrphanClientStarted)
+      window.addEventListener(ORPHANS_HANDOVER_EVENT, this.onOrphansHandedOver)
+    } catch {
+      // No window: only this client's own retries run.
+    }
   }
 
   async setRendererLeaseToken(
@@ -512,14 +842,17 @@ export class TerminalSessionBrokerClient {
         this.lastAuthenticatedDescriptor ??
         this.readDescriptor()
       if (target) {
+        const timeoutMs =
+          this.options.deferredShutdownTimeoutMs ??
+          BROKER_DEFERRED_SHUTDOWN_TIMEOUT_MS
         try {
+          if (await this.activateLeaseOnDataTransport(target, identity, timeoutMs)) return
           await this.requestAuthenticatedDeferredShutdown(
             target,
             { op: 'activate-renderer-lease' },
             'renderer-lease-activated',
             identity,
-            this.options.deferredShutdownTimeoutMs ??
-              BROKER_DEFERRED_SHUTDOWN_TIMEOUT_MS,
+            timeoutMs,
           )
           return
         } catch (error) {
@@ -529,6 +862,63 @@ export class TerminalSessionBrokerClient {
       await wait(BROKER_RENDERER_LEASE_ACTIVATION_RETRY_MS)
     } while (Date.now() < deadline)
     throw lastError
+  }
+
+  /**
+   * Activate the lease on the data connection when there is one. The broker
+   * knows a connection's lease from the frames it carried and arms the exit
+   * grace when the last connection of the current lease closes (Note W in
+   * the broker source). On this connection the activation is one step with
+   * moving the connection to the lease, and it is always read before the
+   * connection's close, so a window that closes before the broker answers
+   * still leaves a connection of the current lease behind. Overlapping
+   * activations also arrive in the order they were made. False when there is
+   * no verified data connection to that broker.
+   */
+  private async activateLeaseOnDataTransport(
+    target: BrokerDescriptor,
+    identity: RendererLeaseIdentity,
+    timeoutMs: number,
+    keepShutdown = false,
+  ): Promise<boolean> {
+    const socket = this.socket
+    if (!socket || socket.destroyed || !descriptorsEqual(this.descriptor, target)) return false
+    const frame: BrokerClientMessage = {
+      token: target.token,
+      rendererLeaseToken: identity.token,
+      rendererLeaseOwnerId: identity.ownerId,
+      rendererLeaseGeneration: identity.generation,
+      op: 'activate-renderer-lease',
+      ...(keepShutdown ? { keepShutdown: true as const } : {}),
+    }
+    const entry: { socket: NodeSocketLike; answer: (() => void) | null } = {
+      socket,
+      answer: null,
+    }
+    const activated = new Promise<void>((resolve) => {
+      entry.answer = resolve
+    })
+    this.dataLeaseActivations = this.dataLeaseActivations.filter(
+      (pending) => pending.socket === socket,
+    )
+    this.dataLeaseActivations.push(entry)
+    let timer: StableTimeoutId | null = null
+    try {
+      socket.write(`${JSON.stringify(frame)}\n`)
+      await Promise.race([
+        activated,
+        new Promise<never>((_resolve, reject) => {
+          timer = stableTimeoutSource.setTimeout(
+            () => reject(new Error('Terminal broker renderer lease activation timed out')),
+            timeoutMs,
+          )
+        }),
+      ])
+      return true
+    } finally {
+      if (timer !== null) stableTimeoutSource.clearTimeout(timer)
+      entry.answer = null
+    }
   }
 
   private captureRendererLeaseIdentity(
@@ -559,6 +949,25 @@ export class TerminalSessionBrokerClient {
       })
       return
     }
+    if (this.brokerReplacement) {
+      // Registered now, the session would be cleared with the old broker's
+      // connection at the end of the replacement. Start it after.
+      const replacement = this.brokerReplacement
+      const waiting = { stopped: false }
+      this.startsAwaitingReplacement.set(sessionId, waiting)
+      void replacement.catch(() => undefined).then(() => {
+        if (this.startsAwaitingReplacement.get(sessionId) === waiting) {
+          this.startsAwaitingReplacement.delete(sessionId)
+        }
+        // Stopped before it ever reached a broker: it never runs.
+        if (waiting.stopped) {
+          callbacks.onExit({ status: 'stopped', exitCode: null, signal: null })
+          return
+        }
+        this.start(sessionId, spawn, transcriptPath, initialInput, callbacks)
+      })
+      return
+    }
     if (!isValidBrokerSessionId(sessionId)) {
       callbacks.onExit({
         status: 'failed',
@@ -568,17 +977,21 @@ export class TerminalSessionBrokerClient {
       })
       return
     }
-    if (this.pendingUnavailableTerminations.size > 0) {
+    // Only this session's own unconfirmed termination blocks it. Another
+    // session stuck in confirmation used to refuse every new terminal until
+    // the renderer reloaded.
+    if (this.unavailableSessions.has(sessionId)) {
       callbacks.onExit({
         status: 'failed',
         exitCode: null,
         signal: null,
         errorMessage:
-          'Terminal broker is recovering from an unconfirmed session failure',
+          'Terminal broker is still confirming that this session stopped',
+        terminalFailure: 'broker-start-failed',
       })
       return
     }
-    this.sessionPids.delete(sessionId)
+    this.sessionRecords.set(sessionId, { inputLost: false, inputDropNotified: false })
     this.explicitlyStoppedSessionIds.delete(sessionId)
     this.callbacks.set(sessionId, callbacks)
     const ackEpoch = this.prepareSessionAck(sessionId, 'spawn')
@@ -589,14 +1002,11 @@ export class TerminalSessionBrokerClient {
       transcriptPath,
       initialInput,
     }).then(
-      () => this.armSessionAck(sessionId, ackEpoch),
-      (error: unknown) =>
-        this.handleSessionRequestFailure(
-          sessionId,
-          ackEpoch,
-          'spawn',
-          error,
-        ),
+      (descriptor) => {
+        this.sessionRecord(sessionId).descriptor = descriptor
+        this.armSessionAck(sessionId, ackEpoch)
+      },
+      (error: unknown) => this.failUnsentSpawn(sessionId, ackEpoch, error),
     )
   }
 
@@ -605,43 +1015,117 @@ export class TerminalSessionBrokerClient {
       callbacks.onUnavailable?.()
       return
     }
+    if (this.brokerReplacement) {
+      // As in start(): registered now, it would be cleared by the replacement.
+      const replacement = this.brokerReplacement
+      void replacement.catch(() => undefined).then(() => {
+        this.attach(sessionId, callbacks)
+      })
+      return
+    }
     if (!isValidBrokerSessionId(sessionId)) {
       callbacks.onUnavailable?.()
       return
     }
-    if (this.pendingUnavailableTerminations.size > 0) {
+    if (this.unavailableSessions.has(sessionId)) {
       callbacks.onUnavailable?.()
       return
     }
-    this.sessionPids.delete(sessionId)
+    this.sessionRecords.set(sessionId, { inputLost: false, inputDropNotified: false })
     this.explicitlyStoppedSessionIds.delete(sessionId)
     this.callbacks.set(sessionId, callbacks)
     const ackEpoch = this.prepareSessionAck(sessionId, 'attach')
     void this.send({ op: 'attach', sessionId }, false).then(
-      () => this.armSessionAck(sessionId, ackEpoch),
-      (error: unknown) =>
+      (descriptor) => {
+        this.sessionRecord(sessionId).descriptor = descriptor
+        this.armSessionAck(sessionId, ackEpoch)
+      },
+      (error: unknown) => {
+        if (
+          error instanceof RendererLeaseChangedError &&
+          this.callbacks.get(sessionId) === callbacks &&
+          this.pendingSessionAcks.get(sessionId)?.epoch === ackEpoch
+        ) {
+          // Superseded, not failed: the connection is fine and the session
+          // healthy. Attach again under the lease this client holds now.
+          this.clearSessionAck(sessionId)
+          this.attach(sessionId, callbacks)
+          return
+        }
         this.handleSessionRequestFailure(
           sessionId,
           ackEpoch,
           'attach',
           error,
-        ),
+        )
+      },
     )
   }
 
   write(sessionId: string, data: string): void {
-    if (
-      this.closing ||
-      this.pendingUnavailableTerminations.has(sessionId) ||
-      !isValidBrokerSessionId(sessionId)
-    ) {
+    if (this.closing || !isValidBrokerSessionId(sessionId)) return
+    const unreachable = this.unavailableSessions.get(sessionId)
+    if (unreachable) {
+      // The session is being written off; tell the user rather than letting
+      // the keystrokes vanish into a terminal that looks alive.
+      this.notifyInputDropped(sessionId, unreachable.callbacks)
       return
     }
     // Only an explicit spawn request may create the broker. A stale handle
     // must never resurrect an empty broker after the real session vanished.
     void this.send({ op: 'input', sessionId, data }, false).catch((error) => {
       this.options.log?.('warn', '[TerminalBroker] Input failed', error)
+      if (error instanceof RendererLeaseChangedError) {
+        // The connection stays, so no reattach will report it later. Report
+        // this input now, outside the once-per-outage bookkeeping.
+        const callbacks = this.callbacks.get(sessionId)
+        if (callbacks) this.reportInputDropped(callbacks)
+        return
+      }
+      // Not reported at once: a reconnect is usually underway. It is reported
+      // once when the session reattaches or is written off.
+      const pending = this.unavailableSessions.get(sessionId)
+      if (pending) this.notifyInputDropped(sessionId, pending.callbacks)
+      else if (this.callbacks.has(sessionId)) {
+        this.sessionRecord(sessionId).inputLost = true
+      }
     })
+  }
+
+  /** At most once per outage; a recovered connection re-arms it. */
+  private notifyInputDropped(
+    sessionId: string,
+    callbacks: TerminalBrokerSessionCallbacks,
+  ): void {
+    const record = this.sessionRecord(sessionId)
+    record.inputLost = false
+    if (record.inputDropNotified) return
+    record.inputDropNotified = true
+    this.reportInputDropped(callbacks)
+  }
+
+  private reportInputDropped(callbacks: TerminalBrokerSessionCallbacks): void {
+    try {
+      callbacks.onInputDropped?.()
+    } catch (error) {
+      this.options.log?.('warn', '[TerminalBroker] Input-dropped callback failed', error)
+    }
+  }
+
+  private sessionRecord(sessionId: string): SessionRecord {
+    let record = this.sessionRecords.get(sessionId)
+    if (!record) {
+      record = { inputLost: false, inputDropNotified: false }
+      this.sessionRecords.set(sessionId, record)
+    }
+    return record
+  }
+
+  /** Drop every per-session record once the session is over for this client. */
+  private forgetSession(sessionId: string): void {
+    this.sessionRecords.delete(sessionId)
+    this.latestResizes.delete(sessionId)
+    this.explicitlyStoppedSessionIds.delete(sessionId)
   }
 
   resize(
@@ -649,13 +1133,24 @@ export class TerminalSessionBrokerClient {
     cols: number,
     rows: number,
   ): void {
+    this.requestResize(sessionId, cols, rows, false)
+  }
+
+  private requestResize(
+    sessionId: string,
+    cols: number,
+    rows: number,
+    claimLease: boolean,
+  ): void {
     if (
       this.closing ||
-      this.pendingUnavailableTerminations.has(sessionId) ||
+      this.unavailableSessions.has(sessionId) ||
       !isValidBrokerSessionId(sessionId)
     ) {
       return
     }
+    const request = { cols, rows }
+    this.latestResizes.set(sessionId, request)
     void this.send(
       {
         op: 'resize',
@@ -664,13 +1159,33 @@ export class TerminalSessionBrokerClient {
         rows,
       },
       false,
-    ).catch(() => undefined)
+      claimLease,
+    ).catch((error: unknown) => {
+      // Superseded by a lease rotation, not lost with the connection: no
+      // reattach will replay it. Ask again under the lease held now, unless a
+      // newer size was asked for meanwhile (that one resends itself).
+      if (
+        error instanceof RendererLeaseChangedError &&
+        this.latestResizes.get(sessionId) === request
+      ) {
+        this.requestResize(sessionId, cols, rows, true)
+      }
+    })
   }
 
   stop(sessionId: string, force: boolean): void {
+    this.requestStop(sessionId, force, false)
+  }
+
+  private requestStop(sessionId: string, force: boolean, claimLease: boolean): void {
+    const waiting = this.startsAwaitingReplacement.get(sessionId)
+    if (waiting) {
+      waiting.stopped = true
+      return
+    }
     if (this.closing || !isValidBrokerSessionId(sessionId)) return
     this.explicitlyStoppedSessionIds.add(sessionId)
-    if (this.pendingUnavailableTerminations.has(sessionId)) {
+    if (this.unavailableSessions.has(sessionId)) {
       // Interrupt an already sleeping exponential-backoff generation. Merely
       // scheduling an immediate retry used to return early while its Promise
       // existed, making an explicit user stop wait up to 30 seconds.
@@ -678,7 +1193,13 @@ export class TerminalSessionBrokerClient {
       this.scheduleUnavailableRecovery(true)
       return
     }
-    void this.send({ op: 'stop', sessionId, force }, false).catch((error) => {
+    void this.send({ op: 'stop', sessionId, force }, false, claimLease).catch((error) => {
+      if (error instanceof RendererLeaseChangedError) {
+        // Superseded, not failed: ask for the same stop under the lease this
+        // client holds now, never escalating it to a forced termination.
+        if (this.callbacks.has(sessionId)) this.requestStop(sessionId, force, true)
+        return
+      }
       this.options.log?.('warn', '[TerminalBroker] Stop failed', error)
       const pending = this.pendingSessionAcks.get(sessionId)
       if (pending) {
@@ -720,15 +1241,20 @@ export class TerminalSessionBrokerClient {
       this.lastAuthenticatedDescriptor ??
       this.readDescriptor()
     if (!target) return
+    const identity = this.captureRendererLeaseIdentity(
+      rendererLeaseToken,
+      rendererLeaseOwnerId,
+      rendererLeaseGeneration,
+    )
+    // Only on this control connection. A broker that never gets it (frozen
+    // while the window closes) arms the same grace itself when the window's
+    // data connection closes (Note W in the broker source), so a second copy
+    // on the data connection, which could arrive after a cancel, is not sent.
     await this.requestAuthenticatedDeferredShutdown(
       target,
       { op: 'schedule-shutdown', graceMs: normalizedGraceMs },
       'shutdown-scheduled',
-      this.captureRendererLeaseIdentity(
-        rendererLeaseToken,
-        rendererLeaseOwnerId,
-        rendererLeaseGeneration,
-      ),
+      identity,
       this.options.deferredShutdownTimeoutMs ??
         BROKER_DEFERRED_SHUTDOWN_TIMEOUT_MS,
     )
@@ -793,13 +1319,16 @@ export class TerminalSessionBrokerClient {
     const target =
       this.descriptor ??
       this.lastAuthenticatedDescriptor ??
-      this.unavailableDescriptor ??
+      this.firstPendingDescriptor() ??
       this.readDescriptor()
     if (!target) {
       this.detach()
+      this.stopOrphanCleanup()
       return
     }
-    const childPids = Array.from(this.sessionPids.values())
+    const childPids = Array.from(this.sessionRecords.values())
+      .map((record) => record.pid)
+      .filter((pid): pid is number => pid !== undefined)
     const timeoutMs =
       this.options.shutdownTimeoutMs ?? BROKER_SHUTDOWN_TIMEOUT_MS
     let requestError: unknown
@@ -824,9 +1353,76 @@ export class TerminalSessionBrokerClient {
       }
     } finally {
       this.detach()
-      this.pendingUnavailableTerminations.clear()
-      this.unavailableDescriptor = null
+      this.unavailableSessions.clear()
+      this.stopOrphanCleanup()
     }
+  }
+
+  /** True while this window has a session on the broker, or one still being confirmed. */
+  hasSessions(): boolean {
+    return this.callbacks.size > 0 || this.unavailableSessions.size > 0
+  }
+
+  /**
+   * Stop the broker this window uses, so the next start() launches a new one
+   * (LEV-405). A broker outlives reloads and plugin updates and keeps what it
+   * was started with — a Node.js binary that has since been removed, or an
+   * older release's code — so a fix can only reach it through a new broker.
+   * Unlike shutdown(), the client stays usable. Refuses while this window
+   * still has sessions: the caller stops them first.
+   */
+  replaceBroker(): Promise<void> {
+    if (this.brokerReplacement) return this.brokerReplacement
+    const attempt = this.performBrokerReplacement().finally(() => {
+      if (this.brokerReplacement === attempt) this.brokerReplacement = null
+    })
+    this.brokerReplacement = attempt
+    return attempt
+  }
+
+  private async performBrokerReplacement(): Promise<void> {
+    if (this.closing) throw new Error('Terminal broker client is shutting down')
+    if (this.hasSessions()) {
+      throw new Error('Terminal broker still has sessions in this window')
+    }
+    const pendingConnection = this.connectPromise
+    if (pendingConnection) {
+      try {
+        await pendingConnection
+      } catch {
+        // Nothing connected; a descriptor may still name a broker to stop.
+      }
+    }
+    const target =
+      this.descriptor ?? this.lastAuthenticatedDescriptor ?? this.readDescriptor()
+    if (!target) {
+      this.detach()
+      return
+    }
+    const timeoutMs =
+      this.options.shutdownTimeoutMs ?? BROKER_SHUTDOWN_TIMEOUT_MS
+    let requestError: unknown
+    try {
+      await this.requestAuthenticatedBrokerShutdown(target, timeoutMs)
+    } catch (error) {
+      requestError = error
+    }
+    const stopped = await this.waitForBrokerStopped(target, [], timeoutMs)
+    this.detach()
+    if (!stopped) {
+      const detail =
+        requestError === undefined
+          ? 'the broker is still alive'
+          : describeError(requestError)
+      throw new Error(`Terminal broker could not be replaced: ${detail}`)
+    }
+  }
+
+  private firstPendingDescriptor(): BrokerDescriptor | null {
+    for (const pending of this.unavailableSessions.values()) {
+      if (pending.descriptor) return pending.descriptor
+    }
+    return null
   }
 
   detach(): void {
@@ -842,12 +1438,22 @@ export class TerminalSessionBrokerClient {
     this.receiveBuffer = ''
     this.clearAllSessionAcks()
     this.explicitlyStoppedSessionIds.clear()
+    this.sessionRecords.clear()
   }
 
+  /** Resolves with the broker the frame was written to. */
   private async send(
     message: BrokerClientCommand,
     allowBrokerStart = true,
-  ): Promise<void> {
+    /**
+     * Activate the lease on this connection first. A request resent after a
+     * lease rotation can reach a fresh connection before the activation sent
+     * on a control connection: the broker would refuse it as stale and drop
+     * the connection. Written in front of it on the same connection, the
+     * activation is always read first (LEV-397).
+     */
+    claimLease = false,
+  ): Promise<BrokerDescriptor> {
     if (this.closing) {
       throw new Error('Terminal broker client is shutting down')
     }
@@ -855,6 +1461,10 @@ export class TerminalSessionBrokerClient {
     // rotate the live client's lease while this old-renderer request is
     // waiting; the broker must still see (and reject) the old lease.
     const rendererLeaseIdentity = this.captureRendererLeaseIdentity()
+    if (this.brokerReplacement) {
+      // Sent now, it could reach the broker that is being stopped.
+      await this.brokerReplacement.catch(() => undefined)
+    }
     const socket = allowBrokerStart
       ? await this.ensureConnected()
       : await this.ensureExistingConnected()
@@ -864,6 +1474,13 @@ export class TerminalSessionBrokerClient {
     const descriptor = this.descriptor
     if (!descriptor || socket.destroyed || socket !== this.socket) {
       throw new Error('Terminal broker is disconnected')
+    }
+    // The lease rotated while this request waited. Its activation may
+    // already be on this connection, and the broker drops a connection that
+    // sends a stale frame after it (LEV-397), taking every attached terminal
+    // with it. The request stays the old renderer's, so fail it here instead.
+    if (!sameRendererLease(rendererLeaseIdentity, this.captureRendererLeaseIdentity())) {
+      throw new RendererLeaseChangedError()
     }
     const frame = JSON.stringify({
       ...message,
@@ -875,7 +1492,21 @@ export class TerminalSessionBrokerClient {
     if (frame.length > MAX_CLIENT_FRAME_BYTES) {
       throw new Error('Terminal broker request exceeds the IPC limit')
     }
+    if (claimLease) {
+      const activation: BrokerClientMessage = {
+        token: descriptor.token,
+        rendererLeaseToken: rendererLeaseIdentity.token,
+        rendererLeaseOwnerId: rendererLeaseIdentity.ownerId,
+        rendererLeaseGeneration: rendererLeaseIdentity.generation,
+        op: 'activate-renderer-lease',
+        keepShutdown: true,
+      }
+      // Its answer is read in turn with no one waiting for it.
+      this.dataLeaseActivations.push({ socket, answer: null })
+      socket.write(`${JSON.stringify(activation)}\n`)
+    }
     socket.write(`${frame}\n`)
+    return descriptor
   }
 
   private ensureConnected(): Promise<NodeSocketLike> {
@@ -911,7 +1542,13 @@ export class TerminalSessionBrokerClient {
         // channel. Fresh spawn/start uses connectOrStart below and may replace
         // a refused descriptor; restored attach must not discard its only
         // trusted owner merely because the first socket attempt lost a race.
-        this.removeDescriptorIfMatchesAndStopped(descriptor)
+        // A wrong proof is different: the port no longer belongs to our
+        // broker, so its descriptor is not a trusted owner any more.
+        if (error instanceof UntrustedBrokerError) {
+          this.removeDescriptorIfMatches(descriptor)
+        } else {
+          this.removeDescriptorIfMatchesAndStopped(descriptor)
+        }
         throw error
       })
     const tracked = attempt.finally(() => {
@@ -925,12 +1562,16 @@ export class TerminalSessionBrokerClient {
     if (generation !== this.transportGeneration) {
       throw new Error('Terminal broker connection was superseded')
     }
+    this.retireLegacyDescriptor()
     const existing = this.readDescriptor()
     if (existing) {
       try {
         return await this.connect(existing, generation)
       } catch (error) {
-        if (isConnectionRefusedError(error)) {
+        if (
+          isConnectionRefusedError(error) ||
+          error instanceof UntrustedBrokerError
+        ) {
           this.removeDescriptorIfMatches(existing)
         } else {
           this.removeDescriptorIfMatchesAndStopped(existing)
@@ -938,24 +1579,90 @@ export class TerminalSessionBrokerClient {
       }
     }
 
-    this.spawnBroker()
-    const deadline =
-      Date.now() + (this.options.startupTimeoutMs ?? BROKER_STARTUP_TIMEOUT_MS)
-    let lastError: unknown = new Error('Terminal broker did not start')
-    while (Date.now() < deadline) {
-      await wait(BROKER_RETRY_MS)
-      if (generation !== this.transportGeneration) {
-        throw new Error('Terminal broker connection was superseded')
-      }
-      const descriptor = this.readDescriptor()
-      if (!descriptor) continue
-      try {
-        return await this.connect(descriptor, generation)
-      } catch (error) {
-        lastError = error
-      }
+    const candidates = await this.resolveNodeCandidates()
+    if (generation !== this.transportGeneration) {
+      throw new Error('Terminal broker connection was superseded')
     }
-    throw lastError
+    if (candidates.length === 0) {
+      throw new TerminalBrokerStartError('node-not-found', NODE_NOT_FOUND_MESSAGE)
+    }
+    const launchFailures: string[] = []
+    let allMissing = true
+    for (const nodePath of candidates) {
+      const launch = this.spawnBroker(nodePath)
+      const deadline =
+        Date.now() + (this.options.startupTimeoutMs ?? BROKER_STARTUP_TIMEOUT_MS)
+      let lastError: unknown = new TerminalBrokerStartError(
+        'broker-start-failed',
+        'Terminal broker did not start',
+      )
+      while (Date.now() < deadline) {
+        await wait(BROKER_RETRY_MS)
+        if (generation !== this.transportGeneration) {
+          throw new Error('Terminal broker connection was superseded')
+        }
+        const descriptor = this.readDescriptor()
+        if (descriptor) {
+          try {
+            return await this.connect(descriptor, generation)
+          } catch (error) {
+            lastError = error
+          }
+          continue
+        }
+        // A Node.js that cannot even start (ENOENT, a broken shim, too old
+        // for the program) fails within moments; try the next one instead of
+        // spending the whole startup window on it.
+        if (launch.failure !== null) break
+      }
+      if (launch.failure === null) throw lastError
+      if (!launch.failure.missing) allMissing = false
+      launchFailures.push(`${nodePath}: ${launch.failure.detail}`)
+      this.options.log?.(
+        'warn',
+        '[TerminalBroker] Broker failed to start with this Node.js',
+        nodePath,
+        launch.failure.detail,
+      )
+    }
+    throw allMissing
+      ? new TerminalBrokerStartError('node-not-found', NODE_NOT_FOUND_MESSAGE)
+      : new TerminalBrokerStartError(
+        'broker-start-failed',
+        `Terminal broker could not start (${launchFailures.join('; ')})`,
+      )
+  }
+
+  /**
+   * Node.js executables to start the broker with. When nothing is found with
+   * the PATH at hand, wait (bounded) for the login shell's PATH and look again
+   * — a Dock-launched Obsidian has no node on its own PATH, and version
+   * managers such as nvm only appear in the login shell's.
+   */
+  private async resolveNodeCandidates(): Promise<string[]> {
+    const locate = (env: Record<string, string | undefined>): string[] =>
+      this.options.locateNode?.(env) ?? locateNodeOnDisk(env)
+    const currentEnv = (): Record<string, string | undefined> =>
+      this.options.getEnv?.() ?? { ...process.env }
+    const found = locate(currentEnv())
+    if (found.length > 0 || !this.options.prepareEnv) return found
+    let timer: StableTimeoutId | null = null
+    try {
+      await Promise.race([
+        this.options.prepareEnv(),
+        new Promise<void>((resolve) => {
+          timer = stableTimeoutSource.setTimeout(
+            resolve,
+            this.options.prepareEnvTimeoutMs ?? BROKER_PREPARE_ENV_TIMEOUT_MS,
+          )
+        }),
+      ])
+    } catch (error) {
+      this.options.log?.('warn', '[TerminalBroker] Login shell PATH unavailable', error)
+    } finally {
+      if (timer !== null) stableTimeoutSource.clearTimeout(timer)
+    }
+    return locate(currentEnv())
   }
 
   private connect(
@@ -978,29 +1685,40 @@ export class TerminalSessionBrokerClient {
         socket.destroy()
         reject(error instanceof Error ? error : new Error(describeError(error)))
       }
-      socket.on('connect', () => {
-        if (settled) return
-        if (generation !== this.transportGeneration) {
-          fail(new Error('Terminal broker connection was superseded'))
-          return
-        }
-        settled = true
-        socket.setTimeout(0)
-        this.socket = socket
-        this.descriptor = descriptor
-        this.lastAuthenticatedDescriptor = descriptor
-        this.receiveBuffer = ''
-        this.reconnectAttempts = 0
-        this.bindSocket(socket)
-        resolve(socket)
+      challengeBroker(socket, descriptor.token, loadCrypto(), {
+        deadlineMs:
+          this.options.connectTimeoutMs ?? BROKER_CONNECT_TIMEOUT_MS,
+        timers: stableTimeoutSource,
+        verified: () => {
+          if (settled) return
+          if (generation !== this.transportGeneration) {
+            fail(new Error('Terminal broker connection was superseded'))
+            return
+          }
+          settled = true
+          socket.setTimeout(0)
+          this.socket = socket
+          this.descriptor = descriptor
+          this.lastAuthenticatedDescriptor = descriptor
+          this.receiveBuffer = ''
+          this.reconnectAttempts = 0
+          this.bindSocket(socket)
+          resolve(socket)
+        },
+        data: (chunk) => {
+          if (this.socket === socket) this.handleData(chunk)
+        },
+        rejected: fail,
       })
       socket.on('timeout', () => fail(new Error('Terminal broker connection timed out')))
       socket.on('error', fail)
+      socket.on('close', () =>
+        fail(new Error('Terminal broker closed the connection before proving itself')),
+      )
     })
   }
 
   private bindSocket(socket: NodeSocketLike): void {
-    socket.on('data', (chunk) => this.handleData(chunk))
     socket.on('close', () => {
       if (this.socket === socket) {
         this.socket = null
@@ -1065,39 +1783,55 @@ export class TerminalSessionBrokerClient {
     if (message.type === 'shutdown-ack') {
       return
     }
+    if (message.type === 'renderer-lease-activated') {
+      // Answers arrive in the order the activations were written.
+      while (
+        this.dataLeaseActivations.length > 0 &&
+        this.dataLeaseActivations[0].socket !== this.socket
+      ) {
+        this.dataLeaseActivations.shift()
+      }
+      this.dataLeaseActivations.shift()?.answer?.()
+      return
+    }
     if (!('sessionId' in message)) return
     const sessionId = message.sessionId
     if (typeof sessionId !== 'string') return
     const callbacks = this.callbacks.get(sessionId)
     if (!callbacks) return
     switch (message.type) {
-      case 'attached':
+      case 'attached': {
         this.clearSessionAck(sessionId)
+        const record = this.sessionRecord(sessionId)
         if (
           typeof message.pid === 'number' &&
           Number.isInteger(message.pid) &&
           message.pid > 0
         ) {
-          this.sessionPids.set(sessionId, message.pid)
+          record.pid = message.pid
         }
+        // The connection is back. Input typed while it was down never
+        // arrived: say so once, then let a later outage report again.
+        if (record.inputLost) this.notifyInputDropped(sessionId, callbacks)
+        record.inputDropNotified = false
         callbacks.onAttached?.(message.pid, message.transcriptPath)
         if (message.replay.length > 0) callbacks.onData(message.replay)
         if (message.status === 'completed') {
           this.callbacks.delete(sessionId)
-          this.sessionPids.delete(sessionId)
+          this.forgetSession(sessionId)
           if (message.outcome) callbacks.onExit(message.outcome)
           else callbacks.onUnavailable?.()
           this.detachIfNoSessions()
         }
         break
+      }
       case 'data':
         callbacks.onData(message.data)
         break
       case 'exit':
         this.clearSessionAck(sessionId)
         this.callbacks.delete(sessionId)
-        this.sessionPids.delete(sessionId)
-        this.explicitlyStoppedSessionIds.delete(sessionId)
+        this.forgetSession(sessionId)
         callbacks.onExit(message.outcome)
         this.detachIfNoSessions()
         break
@@ -1108,21 +1842,20 @@ export class TerminalSessionBrokerClient {
       case 'missing':
         this.clearSessionAck(sessionId)
         this.callbacks.delete(sessionId)
-        this.sessionPids.delete(sessionId)
-        this.explicitlyStoppedSessionIds.delete(sessionId)
+        this.forgetSession(sessionId)
         callbacks.onUnavailable?.()
         this.detachIfNoSessions()
         break
       case 'error':
         this.clearSessionAck(sessionId)
         this.callbacks.delete(sessionId)
-        this.sessionPids.delete(sessionId)
-        this.explicitlyStoppedSessionIds.delete(sessionId)
+        this.forgetSession(sessionId)
         callbacks.onExit({
           status: 'failed',
           exitCode: null,
           signal: null,
           errorMessage: message.message,
+          terminalFailure: 'broker-refused',
         })
         this.detachIfNoSessions()
         break
@@ -1146,6 +1879,37 @@ export class TerminalSessionBrokerClient {
       return isDescriptor(parsed) ? parsed : null
     } catch {
       return null
+    }
+  }
+
+  /**
+   * A broker from before LEV-391 cannot prove it holds its token, so nothing is
+   * ever sent to it. Clear its descriptor so a fresh broker can claim the path.
+   * The old broker is not signalled: its pid may have been reused, and with no
+   * clients left it stops itself, and its sessions, after its idle TTL.
+   */
+  private retireLegacyDescriptor(): void {
+    try {
+      const fs = loadFs()
+      const before = fs.lstatSync(this.descriptorPath)
+      if (!isTrustedDescriptorFile(before)) return
+      const parsed = JSON.parse(fs.readFileSync(this.descriptorPath, 'utf8')) as unknown
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        (parsed as { version?: unknown }).version !== LEGACY_BROKER_VERSION
+      ) {
+        return
+      }
+      const after = fs.lstatSync(this.descriptorPath)
+      if (before.dev !== after.dev || before.ino !== after.ino) return
+      fs.unlinkSync(this.descriptorPath)
+      this.options.log?.(
+        'warn',
+        '[TerminalBroker] Retired a broker that cannot prove its token; starting a new one',
+      )
+    } catch {
+      // No descriptor, or it changed underneath us: nothing to retire.
     }
   }
 
@@ -1186,32 +1950,82 @@ export class TerminalSessionBrokerClient {
     }
   }
 
-  private spawnBroker(): void {
+  /**
+   * Start a broker with one Node.js. The returned record turns non-null once
+   * that Node.js has proven unable to run it: a spawn error, or an exit before
+   * any descriptor appeared (except losing the descriptor race to a broker
+   * another renderer started, which leaves a usable descriptor behind).
+   */
+  private spawnBroker(nodePath: string): {
+    failure: { missing: boolean; detail: string } | null
+  } {
+    const launch: { failure: { missing: boolean; detail: string } | null } = {
+      failure: null,
+    }
     const token = loadCrypto().randomBytes(32).toString('hex')
     const env = this.options.getEnv?.() ?? { ...process.env }
-    const child = loadChildProcess().spawn(
-      'node',
-      ['-e', buildTerminalBrokerSource()],
-      {
-        detached: true,
-        windowsHide: true,
-        env: {
-          ...env,
-          TASKCHUTE_BROKER_DESCRIPTOR: this.descriptorPath,
-          TASKCHUTE_BROKER_TOKEN: token,
-          TASKCHUTE_BROKER_TTL_MS: String(Math.max(
-            5_000,
-            this.options.idleTtlMs ??
-              BROKER_RENDERER_RECONNECT_TTL_MS,
-          )),
+    // Windows caps a command line at 32,767 characters, so the program goes
+    // through stdin behind a short loader there (ProgramPipeLoaderSource).
+    const piped = (this.options.platform ?? process.platform) === 'win32'
+    let child: NodeChildProcessLike
+    try {
+      child = loadChildProcess().spawn(
+        nodePath,
+        ['-e', piped ? programPipeLoader(0) : buildTerminalBrokerSource()],
+        {
+          detached: true,
+          windowsHide: true,
+          env: {
+            ...env,
+            TASKCHUTE_BROKER_DESCRIPTOR: this.descriptorPath,
+            TASKCHUTE_BROKER_TOKEN: token,
+            TASKCHUTE_BROKER_TTL_MS: String(Math.max(
+              5_000,
+              this.options.idleTtlMs ??
+                BROKER_RENDERER_RECONNECT_TTL_MS,
+            )),
+            TASKCHUTE_BROKER_EXIT_GRACE_MS: String(Math.min(
+              BROKER_DEFERRED_SHUTDOWN_MAX_MS,
+              Math.max(
+                BROKER_DEFERRED_SHUTDOWN_MIN_MS,
+                this.options.exitGraceMs ?? BROKER_EXIT_GRACE_MS,
+              ),
+            )),
+          },
+          stdio: piped ? ['pipe', 'ignore', 'ignore'] : 'ignore',
         },
-        stdio: 'ignore',
-      },
-    )
+      )
+      if (piped && child.stdin) {
+        // A node that dies before reading reports through 'exit' below.
+        child.stdin.on('error', () => undefined)
+        child.stdin.end(buildTerminalBrokerSource())
+      }
+    } catch (error) {
+      launch.failure = {
+        missing: errorCode(error) === 'ENOENT',
+        detail: describeError(error),
+      }
+      return launch
+    }
     child.on('error', (error) => {
       this.options.log?.('warn', '[TerminalBroker] Spawn failed', error)
+      launch.failure ??= {
+        missing: errorCode(error) === 'ENOENT',
+        detail: describeError(error),
+      }
+    })
+    child.on('exit', (code, signal) => {
+      if (code === BROKER_EXIT_DESCRIPTOR_TAKEN) return
+      launch.failure ??= {
+        missing: false,
+        detail:
+          code === null
+            ? `exited on signal ${signal ?? 'unknown'}`
+            : `exited with code ${String(code)}`,
+      }
     })
     child.unref()
+    return launch
   }
 
   private async waitForBrokerStopped(
@@ -1293,6 +2107,35 @@ export class TerminalSessionBrokerClient {
     }
   }
 
+  /**
+   * send() rejects only before it writes the frame (startup, connect, or the
+   * frame-size check), so a rejected spawn provably created no process: fail
+   * it at once with the reason. Routing it through unavailable-session
+   * recovery instead made a missing Node.js look like a session to confirm.
+   */
+  private failUnsentSpawn(
+    sessionId: string,
+    epoch: number,
+    error: unknown,
+  ): void {
+    const pending = this.pendingSessionAcks.get(sessionId)
+    if (!pending || pending.epoch !== epoch) return
+    this.clearSessionAck(sessionId)
+    const callbacks = this.callbacks.get(sessionId)
+    if (!callbacks) return
+    this.callbacks.delete(sessionId)
+    this.forgetSession(sessionId)
+    this.options.log?.('warn', '[TerminalBroker] Spawn handshake failed', error)
+    callbacks.onExit({
+      status: 'failed',
+      exitCode: null,
+      signal: null,
+      errorMessage: describeError(error),
+      terminalFailure: terminalFailureOf(error),
+    })
+    this.detachIfNoSessions()
+  }
+
   private handleSessionRequestFailure(
     sessionId: string,
     epoch: number,
@@ -1306,6 +2149,7 @@ export class TerminalSessionBrokerClient {
     if (!callbacks) return
     this.callbacks.delete(sessionId)
     const descriptor =
+      this.sessionRecords.get(sessionId)?.descriptor ??
       this.lastAuthenticatedDescriptor ??
       this.descriptor ??
       this.readDescriptor()
@@ -1319,14 +2163,14 @@ export class TerminalSessionBrokerClient {
       // therefore could not have created a CLI. For restore, the broker
       // contract keeps its trusted descriptor for the full session lifetime;
       // without one there is no authentic process owner to address.
-      this.sessionPids.delete(sessionId)
-      this.explicitlyStoppedSessionIds.delete(sessionId)
+      this.forgetSession(sessionId)
       if (operation === 'spawn') {
         callbacks.onExit({
           status: 'failed',
           exitCode: null,
           signal: null,
           errorMessage: describeError(error),
+          terminalFailure: terminalFailureOf(error),
         })
       } else {
         callbacks.onUnavailable?.()
@@ -1350,6 +2194,7 @@ export class TerminalSessionBrokerClient {
     this.callbacks.delete(sessionId)
     this.clearSessionAck(sessionId)
     const descriptor =
+      this.sessionRecords.get(sessionId)?.descriptor ??
       this.lastAuthenticatedDescriptor ??
       this.descriptor ??
       this.readDescriptor()
@@ -1357,7 +2202,7 @@ export class TerminalSessionBrokerClient {
       this.terminateUnavailableSessions(descriptor, [[sessionId, callbacks]])
       return
     }
-    this.sessionPids.delete(sessionId)
+    this.forgetSession(sessionId)
     this.options.log?.(
       'warn',
       '[TerminalBroker] Stop could not reach an existing session',
@@ -1368,7 +2213,12 @@ export class TerminalSessionBrokerClient {
   }
 
   private detachIfNoSessions(): void {
-    if (this.callbacks.size === 0) {
+    // detach() abandons pending terminations without notifying anyone, which
+    // would leave their runs "running" forever. Wait until they settle.
+    if (
+      this.callbacks.size === 0 &&
+      this.unavailableSessions.size === 0
+    ) {
       this.detach()
     }
   }
@@ -1396,28 +2246,60 @@ export class TerminalSessionBrokerClient {
    * control connection that receives no replay/data, force each live session
    * down, and notify the renderer only after the broker confirms child exit.
    *
-   * Older brokers do not understand terminate-unavailable. If the control
-   * exchange times out, use their existing authenticated shutdown command;
-   * its handler kills all owned process groups before acknowledging. This
-   * intentionally favors eliminating an orphan AI process over preserving
-   * unrelated sessions after protocol corruption.
+   * Recovery is strictly per session and per broker. Each pending session
+   * remembers the broker its frames were written to, and only a
+   * session-scoped terminate-unavailable is ever sent to it. There is no
+   * broker-wide fallback any more: an authenticated `shutdown` kills every
+   * group the broker owns, so it took down healthy terminals opened beside
+   * the stuck one, and when the broker was frozen the queued frame did it
+   * later, on resume, to sessions started after this one was given up.
+   * Every released broker (2.1.0 onward) implements terminate-unavailable,
+   * which is what the fallback existed to work around.
    */
   private terminateUnavailableSessions(
     descriptor: BrokerDescriptor | null,
     sessions: Array<[string, TerminalBrokerSessionCallbacks]>,
   ): void {
     if (sessions.length === 0) return
-    if (descriptor) this.unavailableDescriptor = descriptor
     for (const [sessionId, callbacks] of sessions) {
-      this.pendingUnavailableTerminations.set(sessionId, callbacks)
+      const existing = this.unavailableSessions.get(sessionId)
+      if (existing) {
+        existing.callbacks = callbacks
+        continue
+      }
+      this.unavailableSessions.set(sessionId, {
+        callbacks,
+        descriptor:
+          this.sessionRecords.get(sessionId)?.descriptor ?? descriptor,
+        since: this.monotonicNow(),
+        attempts: 0,
+      })
+      try {
+        callbacks.onConnectionLost?.()
+      } catch (error) {
+        this.options.log?.(
+          'warn',
+          '[TerminalBroker] Connection-lost callback failed',
+          error,
+        )
+      }
+      // Keystrokes typed while the transport was reconnecting are lost for
+      // good once the session is written off; say so now.
+      if (this.sessionRecords.get(sessionId)?.inputLost) {
+        this.notifyInputDropped(sessionId, callbacks)
+      }
     }
     this.scheduleUnavailableRecovery(true)
+  }
+
+  private monotonicNow(): number {
+    return this.options.monotonicNow?.() ?? window.performance.now()
   }
 
   private scheduleUnavailableRecovery(immediate: boolean): void {
     if (
       this.closing ||
-      this.pendingUnavailableTerminations.size === 0 ||
+      this.unavailableSessions.size === 0 ||
       this.unavailableRecoveryPromise
     ) {
       return
@@ -1456,10 +2338,7 @@ export class TerminalSessionBrokerClient {
           return
         }
         this.unavailableRecoveryPromise = null
-        if (
-          !this.closing &&
-          this.pendingUnavailableTerminations.size > 0
-        ) {
+        if (!this.closing && this.unavailableSessions.size > 0) {
           this.unavailableRecoveryAttempt += 1
           this.scheduleUnavailableRecovery(false)
         }
@@ -1471,23 +2350,29 @@ export class TerminalSessionBrokerClient {
     if (
       this.closing ||
       generation !== this.unavailableRecoveryGeneration ||
-      this.pendingUnavailableTerminations.size === 0
+      this.unavailableSessions.size === 0
     ) {
       return
     }
-    const sessions = Array.from(this.pendingUnavailableTerminations.entries())
-    const descriptor =
-      this.unavailableDescriptor ??
+    // A session written off before any broker was known (no descriptor at
+    // the time) is addressed to whichever broker is known now; it answers
+    // 'missing' for a session it never had, which settles it.
+    const fallback =
       this.lastAuthenticatedDescriptor ??
+      this.descriptor ??
       this.readDescriptor()
-    if (descriptor) this.unavailableDescriptor = descriptor
+    for (const pending of this.unavailableSessions.values()) {
+      if (!pending.descriptor && fallback) pending.descriptor = fallback
+    }
+    const sessions = Array.from(this.unavailableSessions.entries())
     const results = new Map<string, UnavailableTerminationResult>()
-    let fallbackShutdownConfirmed = false
-    if (descriptor) {
+    for (const group of this.groupByOwningBroker(sessions)) {
+      if (!group.descriptor) continue
+      this.queueTerminationOnTransport(group.descriptor, group.sessions)
       try {
         await this.requestUnavailableTermination(
-          descriptor,
-          sessions.map(([sessionId]) => sessionId),
+          group.descriptor,
+          group.sessions.map(([sessionId]) => sessionId),
           results,
         )
       } catch (error) {
@@ -1498,82 +2383,438 @@ export class TerminalSessionBrokerClient {
         )
         if (
           isConnectionRefusedError(error) &&
-          sessions.length > 0 &&
-          sessions.every(([sessionId]) =>
+          group.sessions.every(([sessionId]) =>
             this.explicitlyStoppedSessionIds.has(sessionId)) &&
-          this.removeDescriptorIfMatches(descriptor)
+          this.removeDescriptorIfMatches(group.descriptor)
         ) {
           // A broker writes its descriptor only after listen() succeeds.
           // Therefore a refused descriptor plus an explicit user stop means
           // this is stale (possibly a reused live PID), not a process we may
           // signal. Remove only the matching descriptor and reconcile the UI;
           // never kill descriptor.pid.
-          for (const [sessionId, callbacks] of sessions) {
-            this.settleUnavailableSession(sessionId, callbacks)
+          for (const [sessionId, pending] of group.sessions) {
+            this.settleUnavailableSession(sessionId, pending)
           }
-          return
         }
-        fallbackShutdownConfirmed =
-          await this.shutdownAuthenticatedBroker(descriptor, sessions)
       }
-    }
-    if (
-      this.closing ||
-      generation !== this.unavailableRecoveryGeneration
-    ) {
-      return
-    }
-    for (const [sessionId, callbacks] of sessions) {
       if (
         this.closing ||
         generation !== this.unavailableRecoveryGeneration
       ) {
         return
       }
-      if (this.pendingUnavailableTerminations.get(sessionId) !== callbacks) {
-        continue
+    }
+    for (const [sessionId, pending] of sessions) {
+      if (
+        this.closing ||
+        generation !== this.unavailableRecoveryGeneration
+      ) {
+        return
       }
+      if (this.unavailableSessions.get(sessionId) !== pending) continue
       const result = results.get(sessionId)
-      // A result is an individual broker acknowledgement. For sessions that
-      // never received one, authenticated shutdown is the only confirmation
-      // that the broker-owned process is gone. If both control paths fail,
-      // leave the renderer record active instead of falsely repainting it as
-      // interrupted while an unattended CLI may still be alive.
-      if (result === undefined && !fallbackShutdownConfirmed) {
-        continue
+      // A result is an individual broker acknowledgement. Without one, only
+      // proof that the session's own broker is gone confirms the process is
+      // gone; otherwise leave the record active instead of falsely
+      // repainting it as interrupted while an unattended CLI may be alive.
+      if (result !== undefined || this.isUnavailableSessionConfirmedGone(sessionId, pending)) {
+        this.settleUnavailableSession(sessionId, pending, result)
       }
-      this.settleUnavailableSession(sessionId, callbacks, result)
     }
 
     const remaining = sessions.filter(
-      ([sessionId, callbacks]) =>
-        this.pendingUnavailableTerminations.get(sessionId) === callbacks,
+      ([sessionId, pending]) => this.unavailableSessions.get(sessionId) === pending,
     )
     if (
       !this.closing &&
       generation === this.unavailableRecoveryGeneration &&
-      remaining.length > 0 &&
-      this.areUnavailableProcessesConfirmedGone(descriptor, remaining)
-    ) {
-      for (const [sessionId, callbacks] of remaining) {
-        this.settleUnavailableSession(sessionId, callbacks)
-      }
-    } else if (
-      !this.closing &&
-      generation === this.unavailableRecoveryGeneration &&
       remaining.length > 0
     ) {
-      this.options.log?.(
-        'warn',
-        '[TerminalBroker] Session termination remains unconfirmed; retrying with backoff',
-        remaining.map(([sessionId]) => sessionId),
-      )
+      for (const [, pending] of remaining) pending.attempts += 1
+      const expired = this.expiredUnavailableSessions(remaining)
+      if (expired.length > 0) {
+        this.giveUpUnavailableSessions(expired)
+      }
+      if (expired.length < remaining.length) {
+        this.options.log?.(
+          'warn',
+          '[TerminalBroker] Session termination remains unconfirmed; retrying with backoff',
+          remaining
+            .filter((entry) => !expired.includes(entry))
+            .map(([sessionId]) => sessionId),
+        )
+      }
     }
 
-    if (this.pendingUnavailableTerminations.size === 0) {
+    if (this.unavailableSessions.size === 0) {
       this.unavailableRecoveryAttempt = 0
-      this.unavailableDescriptor = null
       this.lastAuthenticatedDescriptor = null
+      if (
+        !this.closing &&
+        generation === this.unavailableRecoveryGeneration
+      ) {
+        this.detachIfNoSessions()
+      }
+    }
+  }
+
+  /**
+   * Also queue the termination on the data transport, once, when that socket
+   * is open to the same broker. It already proved itself, so the token is safe
+   * on it. A frozen (SIGSTOPped) broker cannot answer the control channel's
+   * proof challenge, so the control channel never gets as far as sending the
+   * termination; the frame queued here is what the broker reads on resume,
+   * after the spawn it may still be holding. Its reply is not a confirmation:
+   * confirmation still comes from the control channel or a dead broker.
+   */
+  private queueTerminationOnTransport(
+    descriptor: BrokerDescriptor,
+    sessions: Array<[string, UnavailableSession]>,
+  ): void {
+    const socket = this.socket
+    if (!socket || socket.destroyed || !descriptorsEqual(this.descriptor, descriptor)) {
+      return
+    }
+    for (const [sessionId, pending] of sessions) {
+      if (pending.queuedOnTransport) continue
+      pending.queuedOnTransport = true
+      const frame: BrokerClientMessage = {
+        token: descriptor.token,
+        rendererLeaseToken: this.rendererLeaseToken,
+        rendererLeaseOwnerId: this.rendererLeaseOwnerId,
+        rendererLeaseGeneration: this.rendererLeaseGeneration,
+        op: 'terminate-unavailable',
+        sessionId,
+      }
+      socket.write(`${JSON.stringify(frame)}\n`)
+    }
+  }
+
+  /** Pending sessions grouped by the broker that owns them. */
+  private groupByOwningBroker(
+    sessions: Array<[string, UnavailableSession]>,
+  ): Array<{
+    descriptor: BrokerDescriptor | null
+    sessions: Array<[string, UnavailableSession]>
+  }> {
+    const groups = new Map<string, {
+      descriptor: BrokerDescriptor | null
+      sessions: Array<[string, UnavailableSession]>
+    }>()
+    for (const entry of sessions) {
+      const descriptor = entry[1].descriptor
+      const key = descriptor
+        ? `${String(descriptor.pid)}:${String(descriptor.port)}:${descriptor.token}`
+        : ''
+      const group = groups.get(key) ?? { descriptor, sessions: [] }
+      group.sessions.push(entry)
+      groups.set(key, group)
+    }
+    return Array.from(groups.values())
+  }
+
+  /**
+   * Past the window, measured on a clock that stops while the Mac sleeps,
+   * and only after enough real attempts. Wall-clock time would count the
+   * night and write a session off on the first attempt after wake — which is
+   * exactly when its broker is most likely to answer again.
+   */
+  private expiredUnavailableSessions(
+    sessions: Array<[string, UnavailableSession]>,
+  ): Array<[string, UnavailableSession]> {
+    const giveUpMs =
+      this.options.unavailableConfirmationGiveUpMs ??
+      BROKER_UNAVAILABLE_CONFIRMATION_GIVE_UP_MS
+    const minAttempts =
+      this.options.unavailableConfirmationMinAttempts ??
+      BROKER_UNAVAILABLE_CONFIRMATION_MIN_ATTEMPTS
+    const now = this.monotonicNow()
+    return sessions.filter(([, pending]) =>
+      pending.attempts >= minAttempts && now - pending.since >= giveUpMs,
+    )
+  }
+
+  /**
+   * Stop confirming and report the sessions unavailable. Whatever kept the
+   * broker from answering (a frozen process, a lost socket) has outlasted the
+   * window; the alternative was a terminal that looked alive but swallowed
+   * every keystroke, and no new terminal until a reload.
+   *
+   * Its termination is still unconfirmed: a frozen broker answers no proof,
+   * and nothing is sent before the proof; a frame that did reach it may be
+   * refused under a lease that is no longer current. So it is retried in the
+   * background, across renderer reloads, until the broker confirms it or is
+   * gone; see cleanUpOrphanedSessions.
+   */
+  private giveUpUnavailableSessions(
+    sessions: Array<[string, UnavailableSession]>,
+  ): void {
+    this.options.log?.(
+      'warn',
+      '[TerminalBroker] Gave up confirming session termination; reporting it unavailable',
+      sessions.map(([sessionId]) => sessionId),
+    )
+    const handover = emptyOrphanHandover(this.descriptorPath)
+    for (const [sessionId, pending] of sessions) {
+      if (pending.descriptor) {
+        handover.orphans.push({ sessionId, descriptor: pending.descriptor })
+        handover.unsavedAdds.push(sessionId)
+        if (!this.orphansHandedOver) this.orphanedSessions.set(sessionId, pending.descriptor)
+      }
+      this.settleUnavailableSession(sessionId, pending)
+    }
+    if (handover.orphans.length === 0) return
+    if (this.orphansHandedOver) {
+      try {
+        window.dispatchEvent(new CustomEvent(ORPHANS_HANDOVER_EVENT, { detail: handover }))
+      } catch {
+        // No window.
+      }
+      if (handover.accepted) return
+      // No newer client is left: this one owns the retries again, and
+      // follows the window as before, so the next client can take them.
+      this.orphansHandedOver = false
+      this.followOrphansInWindow()
+    }
+    this.takeOverOrphans(handover)
+  }
+
+  /**
+   * Retry these sessions from now on, and save them. Unsaved changes of the
+   * client that handed them over are saved as this client's own.
+   */
+  private takeOverOrphans(handover: OrphanHandover): void {
+    const descriptors = new Map<string, BrokerDescriptor>()
+    for (const { sessionId, descriptor } of handover.orphans) {
+      if (typeof sessionId !== 'string' || !isDescriptor(descriptor)) continue
+      descriptors.set(sessionId, descriptor)
+      if (!this.orphanedSessions.has(sessionId)) {
+        this.orphanedSessions.set(sessionId, descriptor)
+      }
+    }
+    const remove = handover.unsavedRemoves.filter(
+      (sessionId): sessionId is string => typeof sessionId === 'string',
+    )
+    for (const sessionId of remove) this.orphanedSessions.delete(sessionId)
+    const add: OrphanRecord[] = []
+    for (const sessionId of handover.unsavedAdds) {
+      const descriptor = descriptors.get(sessionId)
+      if (descriptor) add.push({ sessionId, pid: descriptor.pid, port: descriptor.port })
+    }
+    this.persistOrphanChange({ add, remove })
+    this.scheduleOrphanCleanup()
+  }
+
+  /**
+   * Follow the saved retries: at construction, pick up those a previous
+   * renderer left, dropping records of an unreachable broker from the file;
+   * later, on another client's change in this renderer, pick up its additions
+   * and stop retrying what is no longer saved (confirmed by someone else).
+   */
+  private adoptSavedOrphans(atConstruction: boolean): void {
+    if (this.closing) return
+    try {
+      const fs = loadFs()
+      const records = readOrphans(
+        fs,
+        orphanStorePath(this.descriptorPath),
+        isTrustedDescriptorFile,
+      )
+      if (!atConstruction) {
+        const saved = new Set(records.map((record) => record.sessionId))
+        for (const sessionId of Array.from(this.orphanedSessions.keys())) {
+          // Missing because this client could not save it, not confirmed.
+          if (this.unsavedOrphanAdds.has(sessionId)) continue
+          if (!saved.has(sessionId)) this.orphanedSessions.delete(sessionId)
+        }
+      }
+      if (records.length === 0) return
+      // Only the broker in the descriptor can be authenticated.
+      const current = this.readDescriptor()
+      const unreachable: string[] = []
+      for (const record of records) {
+        if (this.orphanedSessions.has(record.sessionId)) continue
+        // Settled here; the file still lists it only because that save failed.
+        if (this.unsavedOrphanRemoves.has(record.sessionId)) continue
+        if (current && current.pid === record.pid && current.port === record.port) {
+          this.orphanedSessions.set(record.sessionId, current)
+        } else {
+          unreachable.push(record.sessionId)
+        }
+      }
+      if (atConstruction && unreachable.length > 0) {
+        this.persistOrphanChange({ remove: unreachable })
+      }
+      this.scheduleOrphanCleanup()
+    } catch (error) {
+      this.options.log?.('warn', '[TerminalBroker] Could not restore pending terminations', error)
+    }
+  }
+
+  /**
+   * Save only this client's change; another client's records stay. A change
+   * that cannot be written is kept and written with the next one.
+   */
+  private persistOrphanChange(change: OrphanChange = {}): void {
+    for (const record of change.add ?? []) {
+      this.unsavedOrphanRemoves.delete(record.sessionId)
+      this.unsavedOrphanAdds.set(record.sessionId, record)
+    }
+    for (const sessionId of change.remove ?? []) {
+      this.unsavedOrphanAdds.delete(sessionId)
+      this.unsavedOrphanRemoves.add(sessionId)
+    }
+    if (this.unsavedOrphanAdds.size === 0 && this.unsavedOrphanRemoves.size === 0) return
+    try {
+      updateOrphans(
+        loadFs(),
+        orphanStorePath(this.descriptorPath),
+        isTrustedDescriptorFile,
+        {
+          add: Array.from(this.unsavedOrphanAdds.values()),
+          remove: Array.from(this.unsavedOrphanRemoves),
+        },
+      )
+    } catch (error) {
+      this.options.log?.('warn', '[TerminalBroker] Could not save pending terminations', error)
+      return
+    }
+    this.unsavedOrphanAdds.clear()
+    this.unsavedOrphanRemoves.clear()
+    try {
+      window.dispatchEvent(
+        new CustomEvent(ORPHANS_SAVED_EVENT, { detail: this.descriptorPath }),
+      )
+    } catch {
+      // No window.
+    }
+  }
+
+  private scheduleOrphanCleanup(): void {
+    if (
+      this.closing ||
+      this.orphanedSessions.size === 0 ||
+      this.orphanCleanupTimer !== null ||
+      this.orphanCleanupRunning
+    ) {
+      return
+    }
+    this.orphanCleanupTimer = stableTimeoutSource.setTimeout(
+      () => {
+        this.orphanCleanupTimer = null
+        void this.cleanUpOrphanedSessions()
+      },
+      this.options.orphanCleanupIntervalMs ?? BROKER_ORPHAN_CLEANUP_INTERVAL_MS,
+    )
+  }
+
+  /**
+   * Only shutdown stops it. detach() runs whenever the last session settles,
+   * which is exactly when orphans are left, and a hot reload keeps this client.
+   * The saved list stays: a broker that outlived a failed shutdown may still
+   * hold the sessions, and the next client drops records of a gone broker.
+   */
+  private stopOrphanCleanup(): void {
+    // A last try for changes not saved yet, so the next renderer sees them.
+    this.persistOrphanChange()
+    this.unsavedOrphanAdds.clear()
+    this.unsavedOrphanRemoves.clear()
+    try {
+      window.removeEventListener(ORPHANS_SAVED_EVENT, this.onOrphansSaved)
+      window.removeEventListener(ORPHANS_CLIENT_STARTED_EVENT, this.onOrphanClientStarted)
+      window.removeEventListener(ORPHANS_HANDOVER_EVENT, this.onOrphansHandedOver)
+    } catch {
+      // No window.
+    }
+    if (this.orphanCleanupTimer !== null) {
+      stableTimeoutSource.clearTimeout(this.orphanCleanupTimer)
+      this.orphanCleanupTimer = null
+    }
+    this.orphanedSessions.clear()
+  }
+
+  /**
+   * Retry the termination of sessions given up on. A session leaves the list
+   * once its broker answers for it (terminated, or missing), or once that
+   * broker is gone: dead with its descriptor gone, refusing its port, or
+   * replaced on it by someone who cannot prove itself (a broker holds its
+   * port until it exits). A dead broker's guards and owner watchdog reap its
+   * sessions. Its UI was settled when it was given up.
+   *
+   * Each round first activates this renderer's lease. A broker frozen through
+   * a reload still holds the previous renderer's lease and refuses this one's
+   * termination until it is activated; activation is the ordinary adoption
+   * barrier, so a stale renderer still cannot take over. It keeps any exit
+   * grace already armed: the window may be closing, and a retry is not a
+   * renderer adopting the sessions.
+   */
+  private async cleanUpOrphanedSessions(): Promise<void> {
+    if (this.closing || this.orphanedSessions.size === 0) return
+    this.orphanCleanupRunning = true
+    const handoverEpoch = this.orphanHandoverEpoch
+    const settled: string[] = []
+    try {
+      const groups = new Map<string, { descriptor: BrokerDescriptor; ids: string[] }>()
+      for (const [sessionId, descriptor] of this.orphanedSessions) {
+        const key = `${String(descriptor.pid)}:${String(descriptor.port)}:${descriptor.token}`
+        const group = groups.get(key) ?? { descriptor, ids: [] }
+        group.ids.push(sessionId)
+        groups.set(key, group)
+      }
+      for (const { descriptor, ids } of groups.values()) {
+        if (this.closing || handoverEpoch !== this.orphanHandoverEpoch) return
+        const forget = (sessionIds: string[]): void => {
+          for (const sessionId of sessionIds) {
+            // By value: records read from the file at different times are
+            // different objects for the same broker.
+            if (descriptorsEqual(this.orphanedSessions.get(sessionId) ?? null, descriptor)) {
+              this.orphanedSessions.delete(sessionId)
+              settled.push(sessionId)
+            }
+          }
+        }
+        if (
+          this.isProcessAlive(descriptor.pid) === false &&
+          !descriptorsEqual(this.readDescriptor(), descriptor)
+        ) {
+          forget(ids)
+          continue
+        }
+        const results = new Map<string, UnavailableTerminationResult>()
+        try {
+          const identity = this.captureRendererLeaseIdentity()
+          const timeoutMs =
+            this.options.deferredShutdownTimeoutMs ??
+            BROKER_DEFERRED_SHUTDOWN_TIMEOUT_MS
+          // On the data connection when there is one: a separate connection
+          // could make the lease current ahead of that connection's own
+          // activation still queued behind other writes. The data connection
+          // would then keep the old lease, and its close would not arm the
+          // exit grace (Note W in the broker source).
+          if (!(await this.activateLeaseOnDataTransport(descriptor, identity, timeoutMs, true))) {
+            await this.requestAuthenticatedDeferredShutdown(
+              descriptor,
+              // The window may be closing: its exit grace stands.
+              { op: 'activate-renderer-lease', keepShutdown: true },
+              'renderer-lease-activated',
+              identity,
+              timeoutMs,
+            )
+          }
+          await this.requestUnavailableTermination(descriptor, ids, results)
+        } catch (error) {
+          if (error instanceof UntrustedBrokerError || isConnectionRefusedError(error)) {
+            forget(ids)
+          }
+        }
+        // Answers that came in before a timeout still count.
+        forget(Array.from(results.keys()))
+      }
+    } finally {
+      this.orphanCleanupRunning = false
+      // Also writes what an earlier save could not.
+      this.persistOrphanChange({ remove: settled })
+      this.scheduleOrphanCleanup()
     }
   }
 
@@ -1585,9 +2826,8 @@ export class TerminalSessionBrokerClient {
     this.unavailableRecoveryGeneration += 1
     this.unavailableRecoveryPromise = null
     if (!clearPending) return
-    this.pendingUnavailableTerminations.clear()
+    this.unavailableSessions.clear()
     this.unavailableRecoveryAttempt = 0
-    this.unavailableDescriptor = null
   }
 
   private invalidateUnavailableRecoverySchedule(): void {
@@ -1596,13 +2836,13 @@ export class TerminalSessionBrokerClient {
 
   private settleUnavailableSession(
     sessionId: string,
-    callbacks: TerminalBrokerSessionCallbacks,
+    pending: UnavailableSession,
     result?: UnavailableTerminationResult,
   ): void {
-    if (this.pendingUnavailableTerminations.get(sessionId) !== callbacks) return
-    this.pendingUnavailableTerminations.delete(sessionId)
-    this.sessionPids.delete(sessionId)
-    this.explicitlyStoppedSessionIds.delete(sessionId)
+    if (this.unavailableSessions.get(sessionId) !== pending) return
+    this.unavailableSessions.delete(sessionId)
+    this.forgetSession(sessionId)
+    const callbacks = pending.callbacks
     try {
       if (
         result &&
@@ -1625,20 +2865,26 @@ export class TerminalSessionBrokerClient {
     }
   }
 
-  private areUnavailableProcessesConfirmedGone(
-    descriptor: BrokerDescriptor | null,
-    sessions: Array<[string, TerminalBrokerSessionCallbacks]>,
+  /**
+   * Whether a pending session is provably gone without a broker answer: its
+   * own broker is dead and has lost its descriptor (its guards reap their
+   * targets when the broker pipe closes, and the owner watchdog reaps the
+   * rest), and, when the broker ever reported one, the session pid is dead
+   * too. A pid that never arrived (the session died before 'attached') is
+   * covered by the first condition. Another broker's death proves nothing.
+   */
+  private isUnavailableSessionConfirmedGone(
+    sessionId: string,
+    pending: UnavailableSession,
   ): boolean {
-    if (descriptor && this.isProcessAlive(descriptor.pid) !== false) {
-      return false
+    const descriptor = pending.descriptor
+    if (descriptor) {
+      if (this.isProcessAlive(descriptor.pid) !== false) return false
+      if (descriptorsEqual(this.readDescriptor(), descriptor)) return false
     }
-    if (descriptor && descriptorsEqual(this.readDescriptor(), descriptor)) {
-      return false
-    }
-    return sessions.every(([sessionId]) => {
-      const pid = this.sessionPids.get(sessionId)
-      return pid !== undefined && this.isProcessAlive(pid) === false
-    })
+    const pid = this.sessionRecords.get(sessionId)?.pid
+    if (pid !== undefined) return this.isProcessAlive(pid) === false
+    return descriptor !== null || this.readDescriptor() === null
   }
 
   private requestUnavailableTermination(
@@ -1673,65 +2919,72 @@ export class TerminalSessionBrokerClient {
           BROKER_UNAVAILABLE_TERMINATION_TIMEOUT_MS,
         () => fail(new Error('Terminal broker termination timed out')),
       )
-      socket.on('connect', () => {
-        for (const sessionId of sessionIds) {
-          const frame: BrokerClientMessage = {
-            token: descriptor.token,
-            rendererLeaseToken: this.rendererLeaseToken,
-            rendererLeaseOwnerId: this.rendererLeaseOwnerId,
-            rendererLeaseGeneration: this.rendererLeaseGeneration,
-            op: 'terminate-unavailable',
-            sessionId,
-          }
-          socket.write(`${JSON.stringify(frame)}\n`)
-        }
-      })
-      socket.on('data', (chunk) => {
-        receiveBuffer += chunk
-        if (receiveBuffer.length > MAX_CLIENT_FRAME_BYTES) {
-          fail(new Error('Terminal broker termination response exceeds the IPC limit'))
-          return
-        }
-        let newline = receiveBuffer.indexOf('\n')
-        while (newline >= 0 && !settled) {
-          const line = receiveBuffer.slice(0, newline)
-          receiveBuffer = receiveBuffer.slice(newline + 1)
-          if (line.length > 0) {
-            try {
-              const message = JSON.parse(line) as BrokerServerMessage
-              if (
-                'sessionId' in message &&
-                typeof message.sessionId === 'string' &&
-                pending.has(message.sessionId)
-              ) {
-                if (message.type === 'terminated-unavailable') {
-                  results.set(message.sessionId, {
-                    interrupted: message.interrupted,
-                    ...(typeof message.transcriptPath === 'string' &&
-                    message.transcriptPath.length > 0 &&
-                    message.transcriptPath.length <= 8 * 1024
-                      ? { transcriptPath: message.transcriptPath }
-                      : {}),
-                    ...(message.outcome ? { outcome: message.outcome } : {}),
-                  })
-                  pending.delete(message.sessionId)
-                } else if (message.type === 'missing') {
-                  // The authenticated broker confirmed it owns no such
-                  // process. Record that confirmation so a later failure for
-                  // another session does not suppress this session's
-                  // unavailable notification.
-                  results.set(message.sessionId, { interrupted: true })
-                  pending.delete(message.sessionId)
-                }
-              }
-            } catch (error) {
-              fail(error)
-              return
+      challengeBroker(socket, descriptor.token, loadCrypto(), {
+        deadlineMs:
+          this.options.unavailableTerminationTimeoutMs ??
+            BROKER_UNAVAILABLE_TERMINATION_TIMEOUT_MS,
+        timers: stableTimeoutSource,
+        verified: () => {
+          for (const sessionId of sessionIds) {
+            const frame: BrokerClientMessage = {
+              token: descriptor.token,
+              rendererLeaseToken: this.rendererLeaseToken,
+              rendererLeaseOwnerId: this.rendererLeaseOwnerId,
+              rendererLeaseGeneration: this.rendererLeaseGeneration,
+              op: 'terminate-unavailable',
+              sessionId,
             }
+            socket.write(`${JSON.stringify(frame)}\n`)
           }
-          newline = receiveBuffer.indexOf('\n')
-        }
-        if (pending.size === 0) finish()
+        },
+        data: (chunk) => {
+          receiveBuffer += chunk
+          if (receiveBuffer.length > MAX_CLIENT_FRAME_BYTES) {
+            fail(new Error('Terminal broker termination response exceeds the IPC limit'))
+            return
+          }
+          let newline = receiveBuffer.indexOf('\n')
+          while (newline >= 0 && !settled) {
+            const line = receiveBuffer.slice(0, newline)
+            receiveBuffer = receiveBuffer.slice(newline + 1)
+            if (line.length > 0) {
+              try {
+                const message = JSON.parse(line) as BrokerServerMessage
+                if (
+                  'sessionId' in message &&
+                  typeof message.sessionId === 'string' &&
+                  pending.has(message.sessionId)
+                ) {
+                  if (message.type === 'terminated-unavailable') {
+                    results.set(message.sessionId, {
+                      interrupted: message.interrupted,
+                      ...(typeof message.transcriptPath === 'string' &&
+                      message.transcriptPath.length > 0 &&
+                      message.transcriptPath.length <= 8 * 1024
+                        ? { transcriptPath: message.transcriptPath }
+                        : {}),
+                      ...(message.outcome ? { outcome: message.outcome } : {}),
+                    })
+                    pending.delete(message.sessionId)
+                  } else if (message.type === 'missing') {
+                    // The authenticated broker confirmed it owns no such
+                    // process. Record that confirmation so a later failure for
+                    // another session does not suppress this session's
+                    // unavailable notification.
+                    results.set(message.sessionId, { interrupted: true })
+                    pending.delete(message.sessionId)
+                  }
+                }
+              } catch (error) {
+                fail(error)
+                return
+              }
+            }
+            newline = receiveBuffer.indexOf('\n')
+          }
+          if (pending.size === 0) finish()
+        },
+        rejected: fail,
       })
       socket.on('timeout', () =>
         fail(new Error('Terminal broker termination timed out')),
@@ -1743,43 +2996,6 @@ export class TerminalSessionBrokerClient {
         }
       })
     })
-  }
-
-  /**
-   * Compatibility fallback for an older authenticated broker that does not
-   * implement terminate-unavailable. Use its existing authenticated shutdown
-   * command instead of signalling descriptor.pid directly: a stale
-   * descriptor whose pid has been reused must never kill an unrelated OS
-   * process. Broker shutdown synchronously SIGKILLs every owned process group
-   * before acknowledging.
-   */
-  private async shutdownAuthenticatedBroker(
-    descriptor: BrokerDescriptor,
-    sessions: Array<[string, TerminalBrokerSessionCallbacks]>,
-  ): Promise<boolean> {
-    const childPids = sessions
-      .map(([sessionId]) => this.sessionPids.get(sessionId))
-      .filter((pid): pid is number => pid !== undefined)
-    const timeoutMs =
-      this.options.unavailableTerminationTimeoutMs ??
-      BROKER_UNAVAILABLE_TERMINATION_TIMEOUT_MS
-    try {
-      await this.requestAuthenticatedBrokerShutdown(
-        descriptor,
-        timeoutMs,
-      )
-      // Older brokers can remove the descriptor and ACK before their child
-      // tree actually disappears. Reuse the same truthful broker+known-child
-      // confirmation as explicit app shutdown.
-      return await this.waitForBrokerStopped(descriptor, childPids, timeoutMs)
-    } catch (error) {
-      this.options.log?.(
-        'warn',
-        '[TerminalBroker] Authenticated broker shutdown failed',
-        error,
-      )
-      return false
-    }
   }
 
   private requestAuthenticatedBrokerShutdown(
@@ -1811,40 +3027,45 @@ export class TerminalSessionBrokerClient {
         timeoutMs,
         () => fail(new Error('Terminal broker shutdown timed out')),
       )
-      socket.on('connect', () => {
-        const frame: BrokerClientMessage = {
-          token: descriptor.token,
-          rendererLeaseToken: this.rendererLeaseToken,
-          rendererLeaseOwnerId: this.rendererLeaseOwnerId,
-          rendererLeaseGeneration: this.rendererLeaseGeneration,
-          op: 'shutdown',
-        }
-        socket.write(`${JSON.stringify(frame)}\n`)
-      })
-      socket.on('data', (chunk) => {
-        receiveBuffer += chunk
-        if (receiveBuffer.length > MAX_CLIENT_FRAME_BYTES) {
-          fail(new Error('Terminal broker shutdown response exceeds the IPC limit'))
-          return
-        }
-        let newline = receiveBuffer.indexOf('\n')
-        while (newline >= 0 && !settled) {
-          const line = receiveBuffer.slice(0, newline)
-          receiveBuffer = receiveBuffer.slice(newline + 1)
-          if (line.length > 0) {
-            try {
-              const message = JSON.parse(line) as BrokerServerMessage
-              if (message.type === 'shutdown-ack') {
-                finish()
+      challengeBroker(socket, descriptor.token, loadCrypto(), {
+        deadlineMs: timeoutMs,
+        timers: stableTimeoutSource,
+        verified: () => {
+          const frame: BrokerClientMessage = {
+            token: descriptor.token,
+            rendererLeaseToken: this.rendererLeaseToken,
+            rendererLeaseOwnerId: this.rendererLeaseOwnerId,
+            rendererLeaseGeneration: this.rendererLeaseGeneration,
+            op: 'shutdown',
+          }
+          socket.write(`${JSON.stringify(frame)}\n`)
+        },
+        data: (chunk) => {
+          receiveBuffer += chunk
+          if (receiveBuffer.length > MAX_CLIENT_FRAME_BYTES) {
+            fail(new Error('Terminal broker shutdown response exceeds the IPC limit'))
+            return
+          }
+          let newline = receiveBuffer.indexOf('\n')
+          while (newline >= 0 && !settled) {
+            const line = receiveBuffer.slice(0, newline)
+            receiveBuffer = receiveBuffer.slice(newline + 1)
+            if (line.length > 0) {
+              try {
+                const message = JSON.parse(line) as BrokerServerMessage
+                if (message.type === 'shutdown-ack') {
+                  finish()
+                  return
+                }
+              } catch (error) {
+                fail(error)
                 return
               }
-            } catch (error) {
-              fail(error)
-              return
             }
+            newline = receiveBuffer.indexOf('\n')
           }
-          newline = receiveBuffer.indexOf('\n')
-        }
+        },
+        rejected: fail,
       })
       socket.on('timeout', () =>
         fail(new Error('Terminal broker shutdown timed out')),
@@ -1863,7 +3084,7 @@ export class TerminalSessionBrokerClient {
     command:
       | { op: 'schedule-shutdown'; graceMs: number }
       | { op: 'cancel-deferred-shutdown' }
-      | { op: 'activate-renderer-lease' },
+      | { op: 'activate-renderer-lease'; keepShutdown?: true },
     expectedResponse:
       | 'shutdown-scheduled'
       | 'shutdown-canceled'
@@ -1896,44 +3117,49 @@ export class TerminalSessionBrokerClient {
         timeoutMs,
         () => fail(new Error('Terminal broker deferred shutdown timed out')),
       )
-      socket.on('connect', () => {
-        const frame: BrokerClientMessage = {
-          token: descriptor.token,
-          rendererLeaseToken: rendererLeaseIdentity.token,
-          rendererLeaseOwnerId: rendererLeaseIdentity.ownerId,
-          rendererLeaseGeneration: rendererLeaseIdentity.generation,
-          ...command,
-        }
-        socket.write(`${JSON.stringify(frame)}\n`)
-      })
-      socket.on('data', (chunk) => {
-        receiveBuffer += chunk
-        if (receiveBuffer.length > MAX_CLIENT_FRAME_BYTES) {
-          fail(
-            new Error(
-              'Terminal broker deferred shutdown response exceeds the IPC limit',
-            ),
-          )
-          return
-        }
-        let newline = receiveBuffer.indexOf('\n')
-        while (newline >= 0 && !settled) {
-          const line = receiveBuffer.slice(0, newline)
-          receiveBuffer = receiveBuffer.slice(newline + 1)
-          if (line.length > 0) {
-            try {
-              const message = JSON.parse(line) as BrokerServerMessage
-              if (message.type === expectedResponse) {
-                finish()
+      challengeBroker(socket, descriptor.token, loadCrypto(), {
+        deadlineMs: timeoutMs,
+        timers: stableTimeoutSource,
+        verified: () => {
+          const frame: BrokerClientMessage = {
+            token: descriptor.token,
+            rendererLeaseToken: rendererLeaseIdentity.token,
+            rendererLeaseOwnerId: rendererLeaseIdentity.ownerId,
+            rendererLeaseGeneration: rendererLeaseIdentity.generation,
+            ...command,
+          }
+          socket.write(`${JSON.stringify(frame)}\n`)
+        },
+        data: (chunk) => {
+          receiveBuffer += chunk
+          if (receiveBuffer.length > MAX_CLIENT_FRAME_BYTES) {
+            fail(
+              new Error(
+                'Terminal broker deferred shutdown response exceeds the IPC limit',
+              ),
+            )
+            return
+          }
+          let newline = receiveBuffer.indexOf('\n')
+          while (newline >= 0 && !settled) {
+            const line = receiveBuffer.slice(0, newline)
+            receiveBuffer = receiveBuffer.slice(newline + 1)
+            if (line.length > 0) {
+              try {
+                const message = JSON.parse(line) as BrokerServerMessage
+                if (message.type === expectedResponse) {
+                  finish()
+                  return
+                }
+              } catch (error) {
+                fail(error)
                 return
               }
-            } catch (error) {
-              fail(error)
-              return
             }
+            newline = receiveBuffer.indexOf('\n')
           }
-          newline = receiveBuffer.indexOf('\n')
-        }
+        },
+        rejected: fail,
       })
       socket.on('timeout', () =>
         fail(new Error('Terminal broker deferred shutdown timed out')),
@@ -1971,6 +3197,7 @@ export class TerminalSessionBrokerClient {
           const ackEpoch = this.prepareSessionAck(sessionId, 'attach')
           try {
             socket.write(`${JSON.stringify(frame)}\n`)
+            this.sessionRecord(sessionId).descriptor = descriptor
             this.armSessionAck(sessionId, ackEpoch)
           } catch (error) {
             this.handleSessionRequestFailure(

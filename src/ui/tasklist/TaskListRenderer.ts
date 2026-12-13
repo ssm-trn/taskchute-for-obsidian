@@ -1,18 +1,21 @@
 import { Platform } from 'obsidian'
-import { TaskInstance } from '../../types'
+import { renderTaskActionsBadge } from '@/features/task-actions/ui/TaskActionsBadge'
+import { renderTaskGoalBadge } from '@/features/goal/ui/TaskGoalBadge'
+import { TaskInstance } from '@/types'
 import TaskItemActionController from './TaskItemActionController'
 import TaskRowController from './TaskRowController'
-import type { RecipeProgressSummary } from '../../features/recipe/ui/RecipeIconRenderer'
-import { AiTaskRowRenderer } from '../../features/ai-task/ui/AiTaskRowRenderer'
-import { matchesAiTaskBoardView } from '../../features/ai-task/services/BoardViewFilter'
-import type { AiTaskBoardView } from '../../features/ai-task/types'
+import type { RecipeProgressSummary } from '@/features/recipe/ui/RecipeIconRenderer'
+import { AiTaskRowRenderer } from '@/features/ai-task/ui/AiTaskRowRenderer'
+import { matchesAiTaskBoardView } from '@/features/ai-task/services/BoardViewFilter'
+import type { AiTaskBoardView } from '@/features/ai-task/types'
 import TaskListPointerDrag, { type DragPointer } from './TaskListPointerDrag'
+import type { ScopedTranslator } from '@/i18n'
 
 export type TaskListRendererHost = {
   taskList: HTMLElement
   taskInstances: TaskInstance[]
   currentDate: Date
-  tv: (key: string, fallback: string, vars?: Record<string, string | number>) => string
+  tv: ScopedTranslator<'taskChuteView'>
   app: {
     workspace: {
       openLinkText: (path: string, sourcePath: string, newLeaf?: boolean) => Promise<void> | void
@@ -61,6 +64,21 @@ export type TaskListRendererHost = {
    * AI Task feature disabled) means 'mixed' — everything renders.
    */
   getAiTaskBoardView?: () => AiTaskBoardView
+  /**
+   * Comments while working (#181): the running row's 💬, and what opens from
+   * it, placed right after the row (a popover's anchor, or a narrow view's panel).
+   */
+  getRunningComments?: (inst: TaskInstance) => { count: number; open: boolean } | null
+  toggleRunningComments?: (inst: TaskInstance) => void
+  renderRowComments?: (inst: TaskInstance) => HTMLElement | null
+  /** Names the task with this taskId, for the ⚡ tooltip (LEV-338). */
+  resolveTaskTitleById?: (taskId: string) => string | undefined
+  /** Opens the task's "⚡ Actions" dialog, the same one as the ⚙ menu's. */
+  showTaskActions?: (inst: TaskInstance) => void
+  /** LEV-421: the task's effective goal, or null (also while goals are off). */
+  describeTaskGoal?: (inst: TaskInstance) => { goalName: string; inheritedFromProject: string | null } | null
+  /** Opens the task's goal picker, the same one as the ⚙ menu's. */
+  showTaskGoalPicker?: (inst: TaskInstance) => void
 }
 
 export default class TaskListRenderer {
@@ -109,6 +127,8 @@ export default class TaskListRenderer {
       showProjectModal: showProjectModalBound,
       showUnifiedProjectModal: showUnifiedProjectModalBound,
       openProjectInSplit: openProjectInSplitBound,
+      getRunningComments: (inst) => this.host.getRunningComments?.(inst) ?? null,
+      toggleRunningComments: (inst) => this.host.toggleRunningComments?.(inst),
     })
     this.rowController = new TaskRowController({
       tv: (key, fallback, vars) => this.host.tv(key, fallback, vars),
@@ -317,6 +337,19 @@ export default class TaskListRenderer {
     const main = taskItem.createDiv({ cls: 'task-item__main' })
     const taskNameContainer = this.rowController.renderTaskName(main, inst)
     this.aiTaskRowRenderer?.render(taskNameContainer, inst)
+    const showTaskActions = this.host.showTaskActions
+    renderTaskActionsBadge(
+      taskNameContainer,
+      inst.task.frontmatter,
+      (taskId) => this.host.resolveTaskTitleById?.(taskId),
+      showTaskActions ? () => showTaskActions(inst) : undefined,
+    )
+    const showGoalPicker = this.host.showTaskGoalPicker
+    renderTaskGoalBadge(
+      taskNameContainer,
+      this.host.describeTaskGoal?.(inst) ?? null,
+      showGoalPicker ? () => showGoalPicker(inst) : undefined,
+    )
     this.actions.renderProject(main, inst)
     this.rowController.renderTimeRangeDisplay(main, inst)
     this.rowController.renderDurationDisplay(main, inst)
@@ -324,6 +357,12 @@ export default class TaskListRenderer {
     this.actions.renderRoutineButton(taskItem, inst)
     this.actions.renderSettingsButton(taskItem, inst)
     this.setupTaskItemEventListeners(taskItem, inst)
+    const comments = this.host.renderRowComments?.(inst)
+    if (comments) {
+      // The row's line moves under its comments (LEV-412); a class, since :has is not allowed.
+      if (comments.classList.contains('taskchute-row-comments')) taskItem.classList.add('has-row-comments')
+      this.host.taskList.appendChild(comments)
+    }
   }
 
   private createDragHandle(taskItem: HTMLElement, inst: TaskInstance, slot: string, idx: number): void {

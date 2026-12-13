@@ -1,13 +1,13 @@
 import { App, TAbstractFile, TFile, normalizePath, parseYaml } from 'obsidian'
-import { t } from '../../../i18n'
+import { t } from '@/i18n'
 import { LOG_HEATMAP_FOLDER, LOG_HEATMAP_LEGACY_FOLDER } from '../constants'
 import {
   HeatmapDayDetail,
   HeatmapDayStats,
   HeatmapExecutionDetail,
   HeatmapYearData,
-} from '../../../types'
-import { computeExecutionInstanceKey } from '../../../utils/logKeys'
+} from '@/types'
+import { computeExecutionInstanceKey } from '@/utils/logKeys'
 
 type NormalizedSummary = { totalTasks: number; completedTasks: number }
 type DailySummaryMap = Record<string, NormalizedSummary>
@@ -455,6 +455,7 @@ export class HeatmapService {
       energyLevel:
         energy !== null && energy > 0 ? Math.min(5, Math.round(energy)) : undefined,
       executionComment: this.pickString(task, ['executionComment', 'comment']),
+      instanceId: this.pickString(task, ['instanceId']) ?? undefined,
       project: this.pickString(task, ['project', 'projectTitle', 'projectName']),
       projectPath: this.pickString(task, ['project_path', 'projectPath']),
       isCompleted: this.isTaskCompleted(task),

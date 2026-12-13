@@ -1,12 +1,16 @@
+import { isProjectInstructionsFrontmatter } from '@/features/project/instructions/ProjectInstructionsConfig'
 import { Notice, TFile } from 'obsidian'
-import { TaskData, TaskInstance, TaskChutePluginLike, ProjectBoardStatus } from '../../types'
-import ProjectSettingsModal from '../modals/ProjectSettingsModal'
-import { listFilesInFolder } from '../../utils/vaultFiles'
+import { applyProjectLink } from '@/features/project/projectLink'
+import { TaskData, TaskInstance, TaskChutePluginLike, ProjectBoardStatus } from '@/types'
+import ProjectPickerModal from '../modals/ProjectPickerModal'
+import { listFilesInFolder } from '@/utils/vaultFiles'
+import { ProjectBoardService } from '@/services/projects'
+import { t, type ScopedTranslator } from '@/i18n'
 
 export interface ProjectControllerHost {
   app: TaskChutePluginLike['app']
   plugin: TaskChutePluginLike
-  tv: (key: string, fallback: string, vars?: Record<string, string | number>) => string
+  tv: ScopedTranslator<'taskChuteView'>
   getInstanceDisplayTitle: (inst: TaskInstance) => string
   renderTaskList: () => void
   getTaskListElement: () => HTMLElement | null | undefined
@@ -42,12 +46,7 @@ export default class ProjectController {
       }
 
       await this.host.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
-        if (projectName) {
-          frontmatter.project = `[[${projectName}]]`
-        } else {
-          delete frontmatter.project
-          delete frontmatter.project_path
-        }
+        applyProjectLink(frontmatter, projectName || null)
         return frontmatter
       })
 
@@ -84,7 +83,7 @@ export default class ProjectController {
       const projectsFolder = this.host.plugin.pathManager.getProjectFolderPath()
       if (!projectsFolder) {
         new Notice(
-          this.host.tv(
+          t(
             'notices.projectFolderUnset',
             'Project files location is not set. Open settings to choose a folder.',
           ),
@@ -104,8 +103,7 @@ export default class ProjectController {
 
       const displayTitle = this.host.getInstanceDisplayTitle(inst)
       const projectFiles = this.getProjectFiles()
-      const modal = new ProjectSettingsModal(this.host.app, {
-        app: this.host.app,
+      const modal = new ProjectPickerModal(this.host.app, {
         plugin: this.host.plugin,
         tv: (key, fallback, vars) => this.host.tv(key, fallback, vars),
         displayTitle,
@@ -114,6 +112,12 @@ export default class ProjectController {
         onSubmit: async (projectPath) => {
           await this.setProjectForTask(inst.task, projectPath)
           this.updateProjectDisplay(inst)
+        },
+        // As todo, so it is among the projects this modal offers next time
+        // and sits in the board's todo column.
+        createProject: async (title) => {
+          const created = await new ProjectBoardService(this.host.plugin).createProject({ title, status: 'todo' })
+          return created.path
         },
       })
       this.host.registerDisposer?.(() => modal.close())
@@ -132,6 +136,7 @@ export default class ProjectController {
 
     const filtered = inScope.filter((file) => {
       const cache = this.host.app.metadataCache.getFileCache(file)
+      if (isProjectInstructionsFrontmatter(cache?.frontmatter)) return false
       const statusValue = cache?.frontmatter?.status as unknown
       const status = normalizeProjectModalStatus(statusValue)
       return status === 'todo' || status === 'in-progress'
@@ -152,16 +157,12 @@ export default class ProjectController {
       await this.host.app.fileManager.processFrontMatter(task.file, (frontmatter: Record<string, unknown>) => {
         if (projectPath) {
           const projectFile = this.host.app.vault.getAbstractFileByPath(projectPath)
-        if (projectFile instanceof TFile) {
-          frontmatter.project = `[[${projectFile.basename}]]`
-          delete frontmatter.project_path
+          applyProjectLink(
+            frontmatter,
+            projectFile instanceof TFile ? projectFile.basename : (projectPath.split('/').pop() ?? projectPath),
+          )
         } else {
-          frontmatter.project = `[[${projectPath.split('/').pop() ?? projectPath}]]`
-          delete frontmatter.project_path
-        }
-        } else {
-          delete frontmatter.project
-          delete frontmatter.project_path
+          applyProjectLink(frontmatter, null)
         }
         return frontmatter
       })

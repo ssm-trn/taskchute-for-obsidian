@@ -7,8 +7,8 @@
  * this store owns bounded serializable UI/replay state, never the process.
  */
 
-import type { AiRunRecord, AiRunStatus, AiStreamEvent } from '../types'
-import { stableTimeoutSource } from '../../../utils/stableTimer'
+import { AI_TASK_HOSTS, type AiRunHost, type AiRunRecord, type AiRunStatus, type AiStreamEvent } from '../types'
+import { stableTimeoutSource } from '@/utils/stableTimer'
 
 export const AI_RUN_SESSION_STATE_STORAGE_KEY =
   'taskchute-plus.ai-run-session-state.v1'
@@ -18,6 +18,8 @@ export const AI_RUN_SESSION_REPLAY_LIMIT = 128 * 1024
 export const AI_RUN_SESSION_EVENT_LIMIT = 400
 export const AI_RUN_SESSION_EVENT_TEXT_LIMIT = 4 * 1024
 export const AI_RUN_SESSION_SERIALIZED_LIMIT = 2_500_000
+/** Shell tab names are short display strings (see ShellTitleTracker). */
+export const AI_RUN_SESSION_TERMINAL_TITLE_LIMIT = 1024
 export const AI_RUN_SESSION_SAVE_DELAY_MS = 300
 /**
  * Lazy tier for terminal-output-driven saves. A busy TUI (spinner frames)
@@ -80,6 +82,11 @@ const VALID_STATUSES: ReadonlySet<AiRunStatus> = new Set([
 const defaultTimer: AiRunSessionTimer = {
   ...stableTimeoutSource,
   now: () => Date.now(),
+}
+
+/** Shell sessions and every agent's runs are restored; anything else is dropped. */
+function isRunHost(value: unknown): value is AiRunHost {
+  return value === 'shell' || AI_TASK_HOSTS.some((host) => host === value)
 }
 
 function boundedString(value: unknown, maxLength = AI_RUN_SESSION_EVENT_TEXT_LIMIT): string | undefined {
@@ -212,7 +219,7 @@ function normalizeRecord(value: unknown): AiRunRecord | null {
     taskName === undefined ||
     startedAt === undefined ||
     !VALID_STATUSES.has(status) ||
-    (host !== 'claude' && host !== 'codex' && host !== 'shell') ||
+    !isRunHost(host) ||
     (mode !== 'terminal' && mode !== 'headless')
   ) {
     return null
@@ -245,7 +252,20 @@ function normalizeRecord(value: unknown): AiRunRecord | null {
   assignString('cwd')
   assignString('recipePath')
   assignString('recipeContentHash', 512)
+  assignString('promptInstructionsNote')
+  assignNumber('promptContextChars')
+  if (typeof source.promptContextTruncated === 'boolean') {
+    record.promptContextTruncated = source.promptContextTruncated
+  }
+  if (Array.isArray(source.promptGoalNotes)) {
+    const notes = source.promptGoalNotes
+      .slice(0, 8)
+      .map((note) => boundedString(note, 8 * 1024))
+      .filter((note): note is string => note !== undefined)
+    if (notes.length > 0) record.promptGoalNotes = notes
+  }
   assignString('parentRunId', 512)
+  if (source.viewClosed === true) record.viewClosed = true
   assignString('instanceId', 512)
   assignString('sessionId', 2 * 1024)
   const terminalSessionId = boundedString(source.terminalSessionId, 256)
@@ -257,6 +277,12 @@ function normalizeRecord(value: unknown): AiRunRecord | null {
   }
   assignString('logNotePath')
   assignString('errorMessage', 8 * 1024)
+  // What a shell session's tab says about the program running in it; an
+  // ended session runs nothing, so only a live one keeps it.
+  if (record.host === 'shell' && ACTIVE_STATUSES.has(record.status)) {
+    assignString('terminalTitle', AI_RUN_SESSION_TERMINAL_TITLE_LIMIT)
+    assignString('terminalLabel', AI_RUN_SESSION_TERMINAL_TITLE_LIMIT)
+  }
   assignNumber('resumedAt')
   assignNumber('endedAt')
   assignNumber('exitCode')
@@ -274,7 +300,9 @@ function normalizeSnapshot(value: unknown): AiRunSessionSnapshot | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const source = value as Record<string, unknown>
   const record = normalizeRecord(source.record)
-  if (!record || record.status === 'stopped') return null
+  // A stopped run is gone once its view closes, unless terminals opened
+  // beside it keep it (viewClosed).
+  if (!record || (record.status === 'stopped' && !record.viewClosed)) return null
   const terminalReplay = boundedString(
     source.terminalReplay,
     AI_RUN_SESSION_REPLAY_LIMIT,

@@ -8,6 +8,11 @@ export interface TaskViewLayoutRenderResult {
   topBarContainer: HTMLElement
   mainContainer: HTMLElement
   contentContainer: HTMLElement
+  /**
+   * Holds the task list without scrolling with it, so what floats over the
+   * list (the day's comments button and window) stays put.
+   */
+  taskListArea: HTMLElement
   taskListContainer: HTMLElement
   taskListElement: HTMLElement
   aiPaneContainer: HTMLElement
@@ -34,7 +39,11 @@ export default class TaskViewLayout {
 
     this.host.createNavigation(contentContainer)
 
-    const taskListContainer = contentContainer.createDiv( {
+    const taskListArea = contentContainer.createDiv({
+      cls: 'taskchute-list-area',
+    })
+
+    const taskListContainer = taskListArea.createDiv( {
       cls: 'task-list-container',
     })
 
@@ -54,6 +63,7 @@ export default class TaskViewLayout {
       topBarContainer,
       mainContainer,
       contentContainer,
+      taskListArea,
       taskListContainer,
       taskListElement,
       aiPaneContainer,

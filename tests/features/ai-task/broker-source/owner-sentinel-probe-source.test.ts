@@ -5,10 +5,12 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { createContext, runInContext } from 'vm'
 
-import { OWNER_SENTINEL_PROBE_SOURCE } from '../../../../src/features/ai-task/services/broker-source/OwnerSentinelProbeSource'
-import { buildTerminalBrokerSource } from '../../../../src/features/ai-task/services/TerminalSessionBrokerSource'
-import { TERMINAL_SESSION_GUARD_SOURCE } from '../../../../src/features/ai-task/services/TerminalSessionGuardSource'
-import { TERMINAL_SESSION_OWNER_WATCHDOG_SOURCE } from '../../../../src/features/ai-task/services/TerminalSessionOwnerWatchdogSource'
+import { OWNER_SENTINEL_PROBE_SOURCE } from '@/features/ai-task/services/broker-source/OwnerSentinelProbeSource'
+import { POSIX_PROCESS_SNAPSHOT_SOURCE } from '@/features/ai-task/services/broker-source/PosixProcessSnapshotSource'
+import { buildTerminalBrokerSource } from '@/features/ai-task/services/TerminalSessionBrokerSource'
+import { TERMINAL_SESSION_GUARD_SOURCE } from '@/features/ai-task/services/TerminalSessionGuardSource'
+import { TERMINAL_SESSION_OWNER_WATCHDOG_SOURCE } from '@/features/ai-task/services/TerminalSessionOwnerWatchdogSource'
+import { stripCommentLines } from '@/features/ai-task/services/broker-source/EmbeddedProgramSource'
 
 /**
  * The one place the three programs branch on the host OS.
@@ -55,12 +57,16 @@ const probeFor = (
     fs: { realpathSync: (value: string) => value, ...overrides.fs },
     cp: { ...overrides.cp },
   })
+  // Every program splices the snapshot fragment beside this one; the probe
+  // takes its timeout from it.
+  runInContext(POSIX_PROCESS_SNAPSHOT_SOURCE, context)
   runInContext(OWNER_SENTINEL_PROBE_SOURCE, context)
   return context as unknown as Probe
 }
 
 const hostProbe = (): Probe => {
   const context = createContext({ Number, String, process, fs, cp: { execFileSync } })
+  runInContext(POSIX_PROCESS_SNAPSHOT_SOURCE, context)
   runInContext(OWNER_SENTINEL_PROBE_SOURCE, context)
   return context as unknown as Probe
 }
@@ -78,14 +84,14 @@ const PROGRAMS = [
 
 describe('sentinel probe fragment composition', () => {
   test.each(PROGRAMS)(
-    'the shipped %s program embeds the fragment verbatim',
+    'the shipped %s program embeds the fragment verbatim, comment lines aside',
     (_name, source) => {
-      expect(source).toContain(OWNER_SENTINEL_PROBE_SOURCE)
+      expect(source).toContain(stripCommentLines(OWNER_SENTINEL_PROBE_SOURCE))
     },
   )
 
   test.each(PROGRAMS)('%s keeps no private copy of the probe', (_name, source) => {
-    const outsideFragment = source.replace(OWNER_SENTINEL_PROBE_SOURCE, '')
+    const outsideFragment = source.replace(stripCommentLines(OWNER_SENTINEL_PROBE_SOURCE), '')
 
     expect(outsideFragment).not.toMatch(
       /function\s+(?:canonicalSentinelPath|sentinelState)\b/u,
@@ -101,7 +107,7 @@ describe('sentinel probe fragment composition', () => {
   // the probe but never reaches the fallback is the bug this fragment exists to
   // remove, and it is invisible from the fragment's own tests.
   test.each(PROGRAMS)('%s resolves an unreadable descriptor', (_name, source) => {
-    const outsideFragment = source.replace(OWNER_SENTINEL_PROBE_SOURCE, '')
+    const outsideFragment = source.replace(stripCommentLines(OWNER_SENTINEL_PROBE_SOURCE), '')
 
     expect(outsideFragment).toContain('resolveUnprovenSentinel(')
     expect(outsideFragment).toContain('probeSentinelState(')
@@ -155,9 +161,41 @@ describe('readSentinelFdPath on darwin', () => {
     ).toEqual({ path: '/tmp/owner.jsonl' })
     expect(execFile).toHaveBeenCalledWith(
       '/usr/sbin/lsof',
-      ['-a', '-p', '42', '-d', '9', '-Fn'],
+      ['-b', '-w', '-a', '-p', '42', '-d', '9', '-Fn'],
       expect.objectContaining({ encoding: 'utf8' }),
     )
+  })
+
+  // A synchronous lsof that never returns stalls the broker's whole event
+  // loop. The probe must be bounded, must not stat mount points (-b), and must
+  // keep lsof's warnings off the guard's stderr, which is the user's terminal.
+  test('bounds lsof and keeps its stderr out of the terminal', () => {
+    const execFile = lsofReturning('p4242\nf9\nn/tmp/owner.jsonl\n')
+
+    probeFor('darwin', { cp: { execFileSync: execFile } }).readSentinelFdPath(42, 9)
+
+    const options = execFile.mock.calls[0]?.[2] as {
+      timeout?: number
+      killSignal?: string
+      stdio?: unknown[]
+    }
+    // The same bound as every ps the programs run, not a second constant.
+    const snapshot = createContext({})
+    runInContext(POSIX_PROCESS_SNAPSHOT_SOURCE, snapshot)
+    const shared = (snapshot as unknown as { posixProbeTimeoutMs(): number }).posixProbeTimeoutMs()
+    expect(options.timeout).toBe(shared)
+    expect(options.killSignal).toBe('SIGKILL')
+    expect(options.stdio?.[2]).toBe('ignore')
+  })
+
+  test('reads a timed-out lsof as the probe being unavailable, not as an answer', () => {
+    const execFileSync = () => {
+      throw errorWith({ code: 'ETIMEDOUT' })
+    }
+
+    expect(
+      probeFor('darwin', { cp: { execFileSync } }).readSentinelFdPath(42, 9),
+    ).toBe('unreadable')
   })
 
   test('reads output without a name field as no such descriptor', () => {
@@ -186,6 +224,40 @@ describe('readSentinelFdPath on darwin', () => {
     expect(
       probeFor('darwin', { cp: { execFileSync } }).readSentinelFdPath(42, 9),
     ).toBe('unreadable')
+  })
+})
+
+// LEV-379: the broker's non-blocking probe runs lsof through execFile, whose
+// error carries the exit as `code` (a number), where execFileSync carries it as
+// `status`. Both have to read the same way.
+describe('sentinelLsofReading', () => {
+  const read = (error: Error | null, output?: string): Reading =>
+    (probeFor('darwin') as Probe & {
+      sentinelLsofReading: (error: Error | null, output?: string) => Reading
+    }).sentinelLsofReading(error, output)
+
+  test('reads the name field as the descriptor path', () => {
+    expect(read(null, 'p4242\nf9\nn/tmp/owner.jsonl\n')).toEqual({ path: '/tmp/owner.jsonl' })
+  })
+
+  test('reads output without a name field as no such descriptor', () => {
+    expect(read(null, 'p4242\nf9\n')).toBe('missing')
+  })
+
+  test.each([
+    ['execFileSync, exit 1', { status: 1 }],
+    ['execFile, exit 1', { code: 1 }],
+  ])('reads %s as lsof answering that nothing matched', (_shape, fields) => {
+    expect(read(errorWith(fields))).toBe('missing')
+  })
+
+  test.each([
+    ['a missing lsof', { code: 'ENOENT' }],
+    ['a timed-out lsof', { code: null, killed: true, signal: 'SIGKILL' }],
+    ['an oversized answer', { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }],
+    ['another exit', { code: 2 }],
+  ])('reads %s as the probe being unavailable', (_shape, fields) => {
+    expect(read(errorWith(fields))).toBe('unreadable')
   })
 })
 

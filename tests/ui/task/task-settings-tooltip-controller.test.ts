@@ -1,13 +1,13 @@
 import TaskSettingsTooltipController, {
   type TaskSettingsTooltipHost,
-} from '../../../src/ui/task/TaskSettingsTooltipController'
+} from '@/ui/task/TaskSettingsTooltipController'
 import TaskTimeController, {
   type TaskTimeControllerHost,
-} from '../../../src/ui/time/TaskTimeController'
-import type { TaskData, TaskInstance } from '../../../src/types'
+} from '@/ui/time/TaskTimeController'
+import type { TaskData, TaskInstance } from '@/types'
 import { Notice } from 'obsidian'
-import { t } from '../../../src/i18n'
-import { SectionConfigService } from '../../../src/services/SectionConfigService'
+import { t } from '@/i18n'
+import { SectionConfigService } from '@/services/SectionConfigService'
 
 /** Test overrides may supply a partial task; the runtime shape stays as written. */
 type InstanceOverrides = Omit<Partial<TaskInstance>, 'task'> & {
@@ -473,7 +473,7 @@ const createTimeController = () => {
         toJSON: () => ({}),
       } as DOMRect),
     })
-    const rectSpy = jest.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function () {
+    const rectSpy = jest.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       if (this.classList.contains('task-settings-tooltip')) {
         return {
           top: 0,
@@ -544,5 +544,43 @@ const createTimeController = () => {
     expect(instance.state).toBe('idle')
     expect(instance.startTime).toBeUndefined()
     expect(document.querySelector('.task-settings-tooltip')).toBeNull()
+  })
+
+  describe('change task type (#182)', () => {
+    const items = () => Array.from(document.querySelectorAll<HTMLElement>('.task-settings-tooltip .tooltip-item'))
+    const changeItem = () => items().find((item) => item.textContent?.includes('Change task type') || item.textContent?.includes('種別を変更'))
+
+    test('is offered where the AI Task feature is available, and opens the modal', () => {
+      const showChangeTaskTypeModal = jest.fn()
+      const controller = new TaskSettingsTooltipController(
+        createHost({ showChangeTaskTypeModal, isAiTaskFeatureEnabled: () => true }),
+      )
+      const instance = createInstance({ state: 'idle' })
+      controller.show(instance, document.body.appendChild(document.createElement('button')))
+      const item = changeItem()
+      expect(item).toBeDefined()
+      item!.click()
+      expect(showChangeTaskTypeModal).toHaveBeenCalledWith(instance)
+    })
+
+    test('is disabled while the task runs', () => {
+      const showChangeTaskTypeModal = jest.fn()
+      const controller = new TaskSettingsTooltipController(
+        createHost({ showChangeTaskTypeModal, isAiTaskFeatureEnabled: () => true }),
+      )
+      controller.show(createInstance({ state: 'running' }), document.body.appendChild(document.createElement('button')))
+      const item = changeItem()!
+      expect(item.classList.contains('disabled')).toBe(true)
+      item.click()
+      expect(showChangeTaskTypeModal).not.toHaveBeenCalled()
+    })
+
+    test('is not shown without the AI Task feature', () => {
+      const controller = new TaskSettingsTooltipController(
+        createHost({ showChangeTaskTypeModal: jest.fn(), isAiTaskFeatureEnabled: () => false }),
+      )
+      controller.show(createInstance({ state: 'idle' }), document.body.appendChild(document.createElement('button')))
+      expect(changeItem()).toBeUndefined()
+    })
   })
 })

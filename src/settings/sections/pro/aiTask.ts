@@ -1,22 +1,24 @@
 import { Notice } from "obsidian"
-import type { Setting, SettingDefinition, SettingDefinitionRender } from "obsidian"
-import { t } from "../../../i18n"
-import { ElectronDirectoryPicker } from "../../../features/ai-task/services/ElectronDirectoryPicker"
-import { isTerminalModeSupportedHere } from "../../../features/ai-task/services/ptyPlatform"
-import type { TaskChuteSettings } from "../../../types"
-import { DEFAULT_SETTINGS } from "../../defaults"
-import { clampedNumber, choice } from "../../controlHandlers"
+import type { Setting, SettingDefinitionRender } from "obsidian"
+import { t } from "@/i18n"
+import { ElectronDirectoryPicker } from "@/features/ai-task/services/ElectronDirectoryPicker"
+import { listAiAgents, type AiCliPathSettingKey } from "@/features/ai-task/agents"
+import {
+  isSkipPermissionsAllowedOnThisDevice,
+  setSkipPermissionsAllowedOnThisDevice,
+} from "@/features/ai-task/services/AiSkipPermissionsConsent"
+import { normalizeAiTaskHost } from "@/features/ai-task/services/AiTaskFrontmatterReader"
+import { DEFAULT_SETTINGS } from "@/settings/defaults"
+import { choice, clampedNumber, validateExistingVaultPath, vaultPath } from "@/settings/controlHandlers"
 import {
   AiTaskToggleGuard,
   handleAiTaskEnabledToggle,
-} from "../../services/aiTaskLifecycle"
+} from "@/settings/services/aiTaskLifecycle"
 import type {
   AnyControlHandler,
   SectionContext,
   SectionModule,
-} from "../../types"
-
-type AiTaskRunMode = NonNullable<TaskChuteSettings["aiTaskRunMode"]>
+} from "@/settings/types"
 
 /**
  * On Windows these launch through a shim that swallows the child process, so a
@@ -28,36 +30,18 @@ function isUnsupportedWindowsCliShim(path: string): boolean {
 }
 
 interface CliPath {
-  key: "aiTaskClaudePath" | "aiTaskCodexPath"
+  key: AiCliPathSettingKey
   name: string
   desc: string
 }
 
+/** One CLI path row per agent, in the order the agents are listed. */
 function cliPaths(): CliPath[] {
-  return [
-    {
-      key: "aiTaskClaudePath",
-      name: t(
-        "settings.aiTask.claudePathName",
-        "Claude CLI path (advanced fallback)",
-      ),
-      desc: t(
-        "settings.aiTask.claudePathDesc",
-        "Normally leave this empty: macOS, Linux, and Windows are auto-detected. Set a custom path only when detection fails. On Windows, do not select a command shim.",
-      ),
-    },
-    {
-      key: "aiTaskCodexPath",
-      name: t(
-        "settings.aiTask.codexPathName",
-        "Codex CLI path (advanced fallback)",
-      ),
-      desc: t(
-        "settings.aiTask.codexPathDesc",
-        "Normally leave this empty: macOS, Linux, and Windows are auto-detected. Set a custom path only when detection fails. On Windows, do not select a command shim.",
-      ),
-    },
-  ]
+  return listAiAgents().map(({ pathSetting }) => ({
+    key: pathSetting.key,
+    name: t(pathSetting.name.key, pathSetting.name.fallback),
+    desc: t(pathSetting.desc.key, pathSetting.desc.fallback),
+  }))
 }
 
 function cliPathHandler(path: CliPath): AnyControlHandler {
@@ -152,47 +136,6 @@ function cliPathRow(
   }
 }
 
-/**
- * The run-mode row, or the note that replaces it.
- *
- * Terminal mode needs a pseudoterminal the plugin can drive through an
- * external command, which exists only on macOS and Linux; elsewhere
- * `resolveRunMode()` degrades every run to the conversation pipeline no matter
- * what this setting holds. Offering the choice there showed "Terminal
- * (interactive)" to Windows users whose runs were never going to be terminal
- * runs, so the row becomes a plain explanation instead. The stored value is
- * left untouched: carrying the vault to a Mac restores the original choice.
- */
-function runModeRow(): SettingDefinition<keyof TaskChuteSettings> {
-  if (!isTerminalModeSupportedHere()) {
-    return {
-      name: t("settings.aiTask.runModeName", "Run mode"),
-      desc: t(
-        "settings.aiTask.runModeFixedDesc",
-        "Conversation mode. This platform has no pseudoterminal the plugin can drive, so runs stream parsed events and take follow-up input instead of embedding the interactive CLI.",
-      ),
-    }
-  }
-  return {
-    name: t("settings.aiTask.runModeName", "Run mode"),
-    desc: t(
-      "settings.aiTask.runModeDesc",
-      "Terminal embeds the interactive CLI session. Conversation mode streams parsed events and supports follow-up input instead.",
-    ),
-    control: {
-      type: "dropdown",
-      key: "aiTaskRunMode",
-      defaultValue: "terminal",
-      options: {
-        terminal: t("settings.aiTask.runModeTerminal", "Terminal (interactive)"),
-        headless: t(
-          "settings.aiTask.runModeHeadless",
-          "Conversation (cross-platform)",
-        ),
-      },
-    },
-  }
-}
 
 /**
  * Everything a Pro license unlocks. Only reached from the Pro page, which has
@@ -219,7 +162,49 @@ export function aiTaskSection(guard: AiTaskToggleGuard): SectionModule {
               defaultValue: false,
             },
           },
-          runModeRow(),
+          {
+            name: t("settings.aiTask.defaultHostName", "Default AI"),
+            desc: t(
+              "settings.aiTask.defaultHostDesc",
+              "The AI a human task runs on when you start it with AI from the goal tree.",
+            ),
+            control: {
+              type: "dropdown",
+              key: "aiTaskDefaultHost",
+              defaultValue: "claude",
+              options: Object.fromEntries(
+                listAiAgents().map((agent) => [agent.id, t(`taskChuteView.${agent.label.key}`, agent.label.fallback)]),
+              ),
+            },
+          },
+          {
+            name: t("settings.aiTask.projectTemplateName", "Template for projects made with AI"),
+            desc: t(
+              "settings.aiTask.projectTemplateDesc",
+              "The note a project made with AI starts from; the AI fills it in along its headings. Left empty, the usual project template is used.",
+            ),
+            control: {
+              type: "file",
+              key: "aiProjectTemplatePath",
+              defaultValue: "",
+              filter: (file) => file.extension === "md",
+              validate: (value) => validateExistingVaultPath(ctx, value, "file"),
+            },
+          },
+          {
+            name: t("settings.aiTask.goalTemplateName", "Template for goals made with AI"),
+            desc: t(
+              "settings.aiTask.goalTemplateDesc",
+              "The note a goal made with AI starts from; the AI fills it in along its sections. Left empty, a goal gets the usual purpose and success line sections.",
+            ),
+            control: {
+              type: "file",
+              key: "aiGoalTemplatePath",
+              defaultValue: "",
+              filter: (file) => file.extension === "md",
+              validate: (value) => validateExistingVaultPath(ctx, value, "file"),
+            },
+          },
           ...paths.map((path) => cliPathRow(ctx, path)),
           {
             name: t("settings.aiTask.retentionName", "Run log retention (days)"),
@@ -236,6 +221,21 @@ export function aiTaskSection(guard: AiTaskToggleGuard): SectionModule {
               placeholder: String(DEFAULT_SETTINGS.aiTaskLogRetentionDays),
             },
           },
+          {
+            name: t(
+              "settings.aiTask.skipPermissionsName",
+              "Allow skip permissions on this device",
+            ),
+            desc: t(
+              "settings.aiTask.skipPermissionsDesc",
+              "When on, every AI task set to skip permissions runs without asking, including ones that start automatically. This setting belongs to this device and is not synced. When off, starting such a task with ▶ asks first, and an automatic start runs it in auto mode.",
+            ),
+            control: {
+              type: "toggle",
+              key: "aiSkipPermissionsOnThisDevice",
+              defaultValue: false,
+            },
+          },
         ],
       },
     ],
@@ -249,12 +249,34 @@ export function aiTaskSection(guard: AiTaskToggleGuard): SectionModule {
         write: (value, ctx) =>
           handleAiTaskEnabledToggle(ctx.plugin, guard, Boolean(value)),
       },
-      aiTaskRunMode: choice<AiTaskRunMode>({
-        read: (settings) => settings.aiTaskRunMode,
+      // LEV-386: kept on this device, never in data.json (which a vault syncs).
+      aiSkipPermissionsOnThisDevice: {
+        read: (ctx) => isSkipPermissionsAllowedOnThisDevice(ctx.app),
+        write: (value, ctx) =>
+          setSkipPermissionsAllowedOnThisDevice(ctx.app, Boolean(value)),
+      },
+      aiTaskDefaultHost: choice({
+        read: (settings) => settings.aiTaskDefaultHost,
         write: (settings, value) => {
-          settings.aiTaskRunMode = value
+          settings.aiTaskDefaultHost = value
         },
-        normalize: (raw) => (raw === "headless" ? "headless" : "terminal"),
+        normalize: normalizeAiTaskHost,
+      }),
+      aiProjectTemplatePath: vaultPath({
+        read: (settings) => settings.aiProjectTemplatePath,
+        write: (settings, value) => {
+          settings.aiProjectTemplatePath = value
+        },
+        empty: null,
+        kind: "file",
+      }),
+      aiGoalTemplatePath: vaultPath({
+        read: (settings) => settings.aiGoalTemplatePath,
+        write: (settings, value) => {
+          settings.aiGoalTemplatePath = value
+        },
+        empty: null,
+        kind: "file",
       }),
       aiTaskLogRetentionDays: clampedNumber({
         read: (settings) => settings.aiTaskLogRetentionDays,

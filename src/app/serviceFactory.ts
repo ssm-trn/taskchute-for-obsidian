@@ -1,7 +1,7 @@
 import { Notice } from "obsidian"
 ;
 
-import { t } from "../i18n";
+import { t, type TranslationKey } from "../i18n";
 import { PathService } from "../services/PathService";
 import { RoutineAliasService } from "../features/routine/services/RoutineAliasService";
 import DayStatePersistenceService from "../services/DayStatePersistenceService";
@@ -31,7 +31,7 @@ export async function initializeServices(plugin: TaskChutePlugin): Promise<Initi
 
 export async function ensureRequiredFolders(pathManager: PathService): Promise<void> {
   const targets: Array<{
-    labelKey: string;
+    labelKey: TranslationKey;
     fallback: string;
     getter: () => string | null;
   }> = [
@@ -43,7 +43,9 @@ export async function ensureRequiredFolders(pathManager: PathService): Promise<v
     {
       labelKey: "paths.projectFolder",
       fallback: "Project folder",
-      getter: () => pathManager.getProjectFolderPath(),
+      // Not the default: an empty Projects folder would appear in every vault
+      // that never used projects. Creating a project makes it.
+      getter: () => pathManager.getChosenProjectFolderPath(),
     },
     {
       labelKey: "paths.logDataFolder",
@@ -73,4 +75,6 @@ export async function ensureRequiredFolders(pathManager: PathService): Promise<v
       }
     }
   }
+  // The names decided above (Task or Tasks, …) are saved once, here.
+  await pathManager.flushRememberedFolderNames();
 }

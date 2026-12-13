@@ -6,14 +6,13 @@
  * this module never mutates its input and never writes back to the note.
  */
 
-import type { AiTaskConfig, AiTaskHost } from '../types'
+import { AI_TASK_HOSTS, type AiTaskConfig, type AiTaskHost } from '../types'
 
-const VALID_HOSTS: readonly AiTaskHost[] = ['claude', 'codex']
-
-function normalizeHost(value: unknown): AiTaskHost {
+/** One of AI_TASK_HOSTS, or 'claude' for anything else. */
+export function normalizeAiTaskHost(value: unknown): AiTaskHost {
   if (typeof value === 'string') {
     const normalized = value.trim().toLowerCase()
-    const match = VALID_HOSTS.find((host) => host === normalized)
+    const match = AI_TASK_HOSTS.find((host) => host === normalized)
     if (match) return match
   }
   return 'claude'
@@ -97,7 +96,7 @@ export function readAiTaskConfig(
   if (frontmatter['ai_task'] !== true) return null
 
   return {
-    host: normalizeHost(frontmatter['ai_task_host']),
+    host: normalizeAiTaskHost(frontmatter['ai_task_host']),
     args: normalizeArgs(frontmatter['ai_task_args']),
     cwd: normalizeCwd(frontmatter['ai_task_cwd']),
   }

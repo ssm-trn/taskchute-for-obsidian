@@ -5,8 +5,13 @@
  * No runtime dependencies; safe to import from tests and every layer.
  */
 
-/** Supported headless CLI hosts */
-export type AiTaskHost = 'claude' | 'codex'
+/**
+ * The AI CLIs a task can run, in the order the UI lists them. Each has a
+ * definition in `agents/`. These are the `ai_task_host` values in task notes.
+ */
+export const AI_TASK_HOSTS = ['claude', 'codex', 'cursor'] as const
+
+export type AiTaskHost = (typeof AI_TASK_HOSTS)[number]
 
 /**
  * What a run record executes: one of the AI CLI hosts, or 'shell' for a
@@ -139,8 +144,23 @@ export interface AiRunRecord {
   recipePath?: string
   recipeVersion?: 1 | 2
   recipeContentHash?: string
+  /**
+   * What the first prompt carried besides the task's own request (LEV-425):
+   * the goal notes of the goal path (top-down), the project instructions
+   * note, how many characters they added, and whether any was cut.
+   */
+  promptGoalNotes?: string[]
+  promptInstructionsNote?: string
+  promptContextChars?: number
+  promptContextTruncated?: boolean
   /** Top-level AI run that owns this panel-local shell session. */
   parentRunId?: string
+  /**
+   * The pane closed this run's own tab while terminals opened beside it
+   * (their parentRunId) were still open. The record stays, so its sidebar
+   * row still leads to them, and goes with the last of them.
+   */
+  viewClosed?: boolean
   host: AiRunHost
   status: AiRunStatus
   /** Execution mode of the child process (see AiRunMode) */
@@ -186,4 +206,41 @@ export interface AiRunRecord {
   pid?: number
   /** Human-readable failure summary, if any */
   errorMessage?: string
+  /**
+   * Shell sessions only: the latest window title a program set on the
+   * terminal (OSC 0/2), cleaned for display. Cleared when the shell is back
+   * at its prompt.
+   */
+  terminalTitle?: string
+  /**
+   * Shell sessions only: what the tab calls the session while a program runs
+   * in it (its title, else its name). Absent while nothing runs: the tab then
+   * shows the session's own name. See ShellTitleTracker.
+   */
+  terminalLabel?: string
+  /**
+   * The latest thing the user should know about the terminal machinery
+   * itself (not the program in it). Shown by the pane beside the terminal,
+   * never written into the PTY stream.
+   */
+  terminalNotice?: AiTerminalNotice
+}
+
+/** A localized notice about a terminal run's machinery. */
+export interface AiTerminalNotice {
+  kind: 'start-failed' | 'connection-lost' | 'input-dropped' | 'interrupted'
+  /** Localized and ready to display. */
+  message: string
+  /** Strictly increasing across notices; a new value is a new notice. */
+  seq: number
+  /**
+   * The broker's own machinery refused the session (LEV-405): offer to
+   * restart the terminals, which starts a new broker.
+   */
+  restartable?: boolean
+  /**
+   * Banner only, no Obsidian Notice: about a run restored at startup, which
+   * the user did not just do anything with.
+   */
+  quiet?: boolean
 }

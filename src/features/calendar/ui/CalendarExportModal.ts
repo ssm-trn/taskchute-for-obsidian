@@ -2,12 +2,13 @@ import { App, Modal, Notice, Setting } from "obsidian"
 import type {
   GoogleCalendarSettings,
   TaskInstance,
-} from "../../../types"
+} from "@/types"
 import {
   GoogleCalendarService,
   CalendarEventBuildResult,
 } from "../services/GoogleCalendarService"
-import { createModalFooter } from "../../../ui/components/modalFooter"
+import { createModalFooter } from "@/ui/components/modalFooter"
+import type { ScopedTranslator } from "@/i18n"
 
 export interface CalendarExportModalOptions {
   app: App
@@ -15,7 +16,7 @@ export interface CalendarExportModalOptions {
   instance: TaskInstance
   viewDate: Date
   settings: GoogleCalendarSettings
-  tv: (key: string, fallback: string, vars?: Record<string, string | number>) => string
+  tv: ScopedTranslator<'taskChuteView'>
   getDisplayTitle: (inst: TaskInstance) => string
   isRoutine: boolean
   onMoveNonRoutineDate?: (dateKey: string) => Promise<void>

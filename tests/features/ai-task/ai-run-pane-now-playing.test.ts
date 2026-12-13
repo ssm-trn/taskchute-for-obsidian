@@ -18,28 +18,28 @@ import {
   AiRunPaneController,
   AI_PANE_EXPANDED_STORAGE_KEY,
   AI_PANE_SIDEBAR_COLLAPSED_STORAGE_KEY,
-} from '../../../src/features/ai-task/ui/AiRunPaneController'
-import type { AiRunPaneControllerHost } from '../../../src/features/ai-task/ui/AiRunPaneController'
+} from '@/features/ai-task/ui/AiRunPaneController'
+import type { AiRunPaneControllerHost } from '@/features/ai-task/ui/AiRunPaneController'
 import {
   AiTaskManager,
   type AiRunChangeType,
   type AiTaskManagerDeps,
-} from '../../../src/features/ai-task/services/AiTaskManager'
+} from '@/features/ai-task/services/AiTaskManager'
 import type {
   AiTerminalDispatcher,
   TerminalRunCallbacks,
   TerminalRunRequest,
-} from '../../../src/features/ai-task/services/dispatchers/TerminalDispatcher'
+} from '@/features/ai-task/services/dispatchers/TerminalDispatcher'
 import type {
   AiDispatcher,
   AiRunExitOutcome,
-} from '../../../src/features/ai-task/services/dispatchers/Dispatcher'
-import type { TerminalViewAdapterLike } from '../../../src/features/ai-task/ui/TerminalViewAdapter'
+} from '@/features/ai-task/services/dispatchers/Dispatcher'
+import type { TerminalViewAdapterLike } from '@/features/ai-task/ui/TerminalViewAdapter'
 import type {
   FileEditorAdapterLike,
   FileEditorOpenOptions,
-} from '../../../src/features/ai-task/ui/FileEditorAdapter'
-import type { AiRunRecord } from '../../../src/features/ai-task/types'
+} from '@/features/ai-task/ui/FileEditorAdapter'
+import type { AiRunRecord } from '@/features/ai-task/types'
 
 type ChangeListener = (record: AiRunRecord, changeType?: AiRunChangeType) => void
 type TerminalDataListener = (chunk: string) => void
@@ -463,8 +463,8 @@ describe('AiRunPaneController NOW PLAYING layout', () => {
 
     test('multiple AI runs share one replaceable task tab until + or split is explicit', () => {
       controller.mount(container)
-      manager.emit(createRun({ id: 'run-a' }))
-      manager.emit(createRun({ id: 'run-b', mode: 'headless' }))
+      manager.emit(createRun({ id: 'run-a', taskName: 'AI デイリーレビュー' }))
+      manager.emit(createRun({ id: 'run-b', taskName: 'Weekly review', mode: 'headless' }))
 
       const strip = container.querySelector('.ai-run-pane__tabstrip')
       expect(strip).not.toBeNull()
@@ -479,11 +479,11 @@ describe('AiRunPaneController NOW PLAYING layout', () => {
       expect(
         tabs[0].querySelector('.ai-run-pane__tab-dot--running'),
       ).not.toBeNull()
-      // Terminal runs read "Terminal"; the label is the content type, not
-      // the task name (that lives in the sidebar).
-      expect(
-        tabs[0].querySelector('.ai-run-pane__tab-label')?.textContent,
-      ).toBe('Terminal')
+      // LEV-376: the tab carries the task's name, the same as its sidebar
+      // row (full name in the tooltip), not the content type.
+      const label = tabs[0].querySelector('.ai-run-pane__tab-label')
+      expect(label?.textContent).toBe('AI デイリーレビュー')
+      expect(label?.getAttribute('title')).toBe('AI デイリーレビュー')
 
       container
         .querySelector<HTMLElement>('.ai-run-pane__run[data-run-id="run-b"]')
@@ -491,13 +491,41 @@ describe('AiRunPaneController NOW PLAYING layout', () => {
       tabs = container.querySelectorAll('.ai-run-pane__tab')
       expect(tabs).toHaveLength(1)
       expect(tabs[0].getAttribute('data-run-id')).toBe('run-b')
+      // Headless runs too: the task's name, not "Events".
       expect(
         tabs[0].querySelector('.ai-run-pane__tab-label')?.textContent,
-      ).toBe('Events')
+      ).toBe('Weekly review')
       expect(tabs[0].classList.contains('is-active')).toBe(true)
       expect(
         container.querySelector('.ai-run-pane__tab[data-run-id="run-a"]'),
       ).toBeNull()
+    })
+
+    test('a shell tab shows what runs in it, and its own name otherwise (LEV-376)', () => {
+      controller.mount(container)
+      const shell = createRun({
+        id: 'shell-1',
+        host: 'shell',
+        taskPath: '',
+        taskName: 'Terminal',
+      })
+      manager.emit(shell)
+      const label = () =>
+        container.querySelector(
+          '.ai-run-pane__tab[data-run-id="shell-1"] .ai-run-pane__tab-label',
+        )
+      expect(label()?.textContent).toBe('Terminal')
+
+      // Claude Code named its conversation: the tab (and the row) follow.
+      shell.terminalLabel = 'ID63 書き直し'
+      manager.emit(shell)
+      expect(label()?.textContent).toBe('ID63 書き直し')
+      expect(label()?.getAttribute('title')).toBe('ID63 書き直し')
+
+      // Back at the prompt: the session's own name again.
+      delete shell.terminalLabel
+      manager.emit(shell)
+      expect(label()?.textContent).toBe('Terminal')
     })
 
     test('sidebar and content live inside a layout row that collapse hides', () => {
@@ -542,8 +570,45 @@ describe('AiRunPaneController NOW PLAYING layout', () => {
     })
   })
 
+  describe('collapsed to the tab row', () => {
+    const collapse = () =>
+      container.querySelector<HTMLButtonElement>('.ai-run-pane__collapse')?.click()
+
+    test('the sidebar toggle on the collapsed row opens the pane first, wherever it sits', () => {
+      controller.mount(container)
+      collapse()
+      manager.emit(createRun())
+      const toggle = () => container.querySelector<HTMLButtonElement>('.ai-run-pane__sidebar-toggle')
+      expect(pane()?.classList.contains('is-collapsed')).toBe(true)
+      expect(adapters).toHaveLength(0)
+
+      // On the sidebar's toolbar.
+      toggle()?.click()
+      expect(pane()?.classList.contains('is-collapsed')).toBe(false)
+      expect(pane()?.classList.contains('is-sidebar-collapsed')).toBe(true)
+      expect(adapters).toHaveLength(1)
+
+      // Right after ▾, the sidebar hidden.
+      collapse()
+      toggle()?.click()
+      expect(pane()?.classList.contains('is-collapsed')).toBe(false)
+      expect(pane()?.classList.contains('is-sidebar-collapsed')).toBe(false)
+    })
+
+    test('the sidebar toggle never opens a terminal into collapsed bodies', () => {
+      controller.mount(container)
+      collapse()
+      manager.emit(createRun())
+      // Restoring a stored hidden sidebar runs while the pane may be collapsed.
+      ;(controller as unknown as { setSidebarCollapsed(collapsed: boolean, persist: boolean): void })
+        .setSidebarCollapsed(true, false)
+      expect(pane()?.classList.contains('is-collapsed')).toBe(true)
+      expect(adapters).toHaveLength(0)
+    })
+  })
+
   describe('independent sidebar collapse', () => {
-    test('collapses to an icon rail without collapsing the run content and persists it', () => {
+    test('hides the sidebar from a toggle on its edge without collapsing the run content, and persists it', () => {
       controller.mount(container)
       manager.emit(createRun())
 
@@ -551,6 +616,10 @@ describe('AiRunPaneController NOW PLAYING layout', () => {
         '.ai-run-pane__sidebar-toggle',
       )
       expect(toggle).not.toBeNull()
+      // Open: the last control of the sidebar's toolbar, past files and history.
+      const toolbar = container.querySelector('.ai-run-pane__sidebar-toolbar')
+      expect(toggle?.parentElement).toBe(toolbar)
+      expect(toolbar?.lastElementChild).toBe(toggle)
       adapters[0].fit.mockClear()
       toggle?.click()
 
@@ -566,6 +635,9 @@ describe('AiRunPaneController NOW PLAYING layout', () => {
         true,
       )
       expect(adapters[0].fit).toHaveBeenCalled()
+      // Hidden: the sidebar's edge is gone, so the toggle moves right after ▾.
+      expect(container.querySelector('.ai-run-pane__collapse')?.nextElementSibling).toBe(toggle)
+      expect(toggle?.closest('.ai-run-pane__sidebar')).toBeNull()
 
       toggle?.click()
       expect(pane()?.classList.contains('is-sidebar-collapsed')).toBe(false)
@@ -573,6 +645,18 @@ describe('AiRunPaneController NOW PLAYING layout', () => {
         AI_PANE_SIDEBAR_COLLAPSED_STORAGE_KEY,
         false,
       )
+      expect(toolbar?.lastElementChild).toBe(toggle)
+    })
+
+    test('keeps the keyboard focus on the toggle as it moves', () => {
+      controller.mount(container)
+      manager.emit(createRun())
+      const toggle = container.querySelector<HTMLButtonElement>('.ai-run-pane__sidebar-toggle')!
+      toggle.focus()
+      toggle.click()
+      expect(document.activeElement).toBe(toggle)
+      toggle.click()
+      expect(document.activeElement).toBe(toggle)
     })
 
     test('restores the collapsed sidebar without re-persisting mount state', () => {
@@ -1040,7 +1124,7 @@ describe('AiRunPaneController NOW PLAYING layout', () => {
       expect(rows()).toHaveLength(0)
     })
 
-    test('the sidebar row × mirrors the tab × for active runs', () => {
+    test('the sidebar row × closes the row, stopping an active run', () => {
       controller.mount(container)
       const runA = createRun({ id: 'run-a', taskPath: 'TASKS/a.md' })
       const runB = createRun({ id: 'run-b', taskPath: 'TASKS/b.md' })
@@ -1051,7 +1135,8 @@ describe('AiRunPaneController NOW PLAYING layout', () => {
         '.ai-run-pane__run[data-run-id="run-b"] .ai-run-pane__run-close',
       )
       expect(rowClose).not.toBeNull()
-      expect(rowClose?.getAttribute('aria-label')).toBe('Stop and close run')
+      // It closes every tab of the row (LEV-383); this row has one.
+      expect(rowClose?.getAttribute('aria-label')).toBe("Close all of this task's tabs")
       rowClose?.click()
 
       expect(manager.stopRun).toHaveBeenCalledWith('run-b')
@@ -1267,7 +1352,7 @@ describe('AiRunPaneController × + AiTaskManager persist ordering', () => {
           getFileCache: jest.fn(() => ({ frontmatter: { ai_task: true } })),
         },
       },
-      dispatchers: { claude: headlessDispatcher, codex: headlessDispatcher },
+      dispatchers: { claude: headlessDispatcher, codex: headlessDispatcher, cursor: headlessDispatcher },
       binaryLocator: { resolve: jest.fn(async () => '/bin/claude') },
       logWriter: {
         writeRunLog: jest.fn(async () => 'log.md'),

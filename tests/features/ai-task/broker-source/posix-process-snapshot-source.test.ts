@@ -1,9 +1,9 @@
 import { createContext, runInContext } from 'vm'
 
-import { POSIX_PROCESS_SNAPSHOT_SOURCE } from '../../../../src/features/ai-task/services/broker-source/PosixProcessSnapshotSource'
-import { buildTerminalBrokerSource } from '../../../../src/features/ai-task/services/TerminalSessionBrokerSource'
-import { TERMINAL_SESSION_GUARD_SOURCE } from '../../../../src/features/ai-task/services/TerminalSessionGuardSource'
-import { TERMINAL_SESSION_OWNER_WATCHDOG_SOURCE } from '../../../../src/features/ai-task/services/TerminalSessionOwnerWatchdogSource'
+import { POSIX_PROCESS_SNAPSHOT_SOURCE } from '@/features/ai-task/services/broker-source/PosixProcessSnapshotSource'
+import { buildTerminalBrokerSource } from '@/features/ai-task/services/TerminalSessionBrokerSource'
+import { TERMINAL_SESSION_GUARD_SOURCE } from '@/features/ai-task/services/TerminalSessionGuardSource'
+import { TERMINAL_SESSION_OWNER_WATCHDOG_SOURCE } from '@/features/ai-task/services/TerminalSessionOwnerWatchdogSource'
 import {
   DARWIN_PS_AXO_TEXT,
   DESCENDANT_TREE_TEXT,
@@ -13,6 +13,7 @@ import {
   LSTART_SINGLE_DIGIT_DAY_EPOCH_MS,
   PS_DIALECTS,
 } from './psSnapshots'
+import { stripCommentLines } from '@/features/ai-task/services/broker-source/EmbeddedProgramSource'
 
 /**
  * The broker, guard and watchdog each ship as `node -e <one string>`, so this
@@ -84,9 +85,9 @@ const PROGRAMS = [
 
 describe('posix snapshot fragment composition', () => {
   test.each(PROGRAMS)(
-    'the shipped %s program embeds the fragment verbatim',
+    'the shipped %s program embeds the fragment verbatim, comment lines aside',
     (_name, source) => {
-      expect(source).toContain(POSIX_PROCESS_SNAPSHOT_SOURCE)
+      expect(source).toContain(stripCommentLines(POSIX_PROCESS_SNAPSHOT_SOURCE))
     },
   )
 
@@ -102,7 +103,7 @@ describe('posix snapshot fragment composition', () => {
   // `toContain` alone would still pass if a program grew a second, private copy
   // beside the shared one, which is exactly how the three drifted apart before.
   test.each(PROGRAMS)('%s keeps no private copy of the parser', (_name, source) => {
-    const outsideFragment = source.replace(POSIX_PROCESS_SNAPSHOT_SOURCE, '')
+    const outsideFragment = source.replace(stripCommentLines(POSIX_PROCESS_SNAPSHOT_SOURCE), '')
 
     expect(outsideFragment).not.toMatch(
       /function\s+(?:snapshotIdentity|parsePosixSnapshot)\b/u,
@@ -140,6 +141,37 @@ describe('posixSnapshotPsArgs', () => {
       ])
     },
   )
+
+  // Every caller runs ps synchronously on its event loop. An unbounded ps that
+  // hangs after the Mac wakes would freeze the broker while its socket still
+  // accepts connections; the bounded call throws, and callers read that as
+  // "snapshot unavailable" (unknown), exactly like any other failed ps.
+  test('bounds every snapshot so a hung ps cannot stall the caller', () => {
+    const options = posix.posixSnapshotPsOptions({}) as unknown as {
+      timeout?: number
+      killSignal?: string
+    }
+
+    expect(options.timeout).toBeGreaterThan(0)
+    expect(options.timeout).toBeLessThanOrEqual(30_000)
+    expect(options.killSignal).toBe('SIGKILL')
+  })
+
+  test.each(PROGRAMS)('every ps the %s program runs is bounded', (_name, source) => {
+    // The broker reaches ps through psPath (a test hook whose default is
+    // '/bin/ps'); a call passes it as the first argument, the definition does
+    // not. The other programs name the path directly.
+    const calls = source.split(/'\/bin\/ps'(?!;)|\bpsPath(?=,)/).slice(1)
+
+    expect(calls.length).toBeGreaterThan(0)
+    for (const call of calls) {
+      const options = call.slice(0, 400)
+      expect(
+        options.includes('posixSnapshotPsOptions(') ||
+          options.includes('timeout: posixProbeTimeoutMs()'),
+      ).toBe(true)
+    }
+  })
 
   test('pins the locale so lstart stays parseable', () => {
     const options = posix.posixSnapshotPsOptions({ LANG: 'ja_JP.UTF-8', HOME: '/home/x' })

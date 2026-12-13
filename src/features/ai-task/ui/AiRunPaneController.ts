@@ -8,7 +8,9 @@
  * slim internal tab strip (one replaceable top-level AI-task slot plus any
  * explicit + shell tabs) and its own bodies element;
  * each panel's corner actions hold its local ◫ split control, while the
- * global ⤢ expand toggle lives in the AI Runs header. Bodies are kept per run
+ * pane's own controls (▾ collapse, ⤢ expand) lie over the two ends of that
+ * tab row instead of a title row, and the sidebar toggle sits on the
+ * sidebar's edge. Bodies are kept per run
  * in a Map and only each
  * panel's selected body is visible, so state (scroll position, terminal
  * screen) survives selection switches. Starting concurrent AI tasks only
@@ -31,13 +33,16 @@
  * merged into the primary instead (the reference reducer removes any panel
  * whose last tab closes — a dead primary never stays on screen).
  *
- * × semantics (tab and sidebar row alike): on an ACTIVE run it requests a
- * stop AND closes the run's view in one action — the teardown waits for the
- * manager's 'persisted' notification (the end of the log persist chain), so
- * the exit-time terminal snapshot is always taken from a live adapter. On
- * an already-finished run it closes immediately. Runs that reach 'stopped'
- * keep auto-closing on 'persisted' even without a × click; stopped runs
- * never regain a view on a mount replay.
+ * × semantics: a tab's × closes that run; the sidebar row's × asks first,
+ * then does the same for every tab of the row (LEV-383). On an ACTIVE run it
+ * requests a stop AND closes the run's view in one action — the teardown
+ * waits for the manager's 'persisted' notification (the end of the log
+ * persist chain), so the exit-time terminal snapshot is always taken from a
+ * live adapter. On an already-finished run it closes immediately. Runs that
+ * reach 'stopped' keep auto-closing on 'persisted' even without a × click;
+ * stopped runs never regain a view on a mount replay. Closing a task run's
+ * tab leaves the terminals opened beside it (+, split, resumed) open: its
+ * sidebar row stays as the way back to them until the last of them closes.
  *
  * The expand toggle fills the available view height (.is-expanded on the
  * pane, the --expanded chrome class on the host container). xterm follows
@@ -93,7 +98,7 @@
  * textContent only (xterm renders inside its own subtree via the adapter).
  */
 
-import { Notice, setIcon } from 'obsidian'
+import { Notice, Platform, setIcon } from 'obsidian'
 import {
   AiRunAlreadyActiveError,
   AiSessionUnavailableError,
@@ -101,9 +106,11 @@ import {
   DEFAULT_TERMINAL_COLS,
   DEFAULT_TERMINAL_ROWS,
   type AiRunChangeType,
+  type AiSessionResumeOptions,
   type AiShellSessionOptions,
 } from '../services/AiTaskManager'
 import { formatAiResultSummary } from '../services/AiResultSummary'
+import { runTabLabel, type RunTabFallbackLabels } from './runTabLabel'
 import { AiBinaryNotFoundError } from '../services/BinaryLocator'
 import {
   formatWorkspacePathForTerminal,
@@ -121,8 +128,21 @@ import type {
 } from './TerminalViewAdapter'
 import type { FileEditorAdapterFactory } from './FileEditorAdapter'
 import { AI_PANE_MAX_HEIGHT_RATIO, AiPaneResizer } from './AiPaneResizer'
+import {
+  AI_SIDEBAR_DEFAULT_WIDTH_PX,
+  AiSidebarResizer,
+  clampSidebarWidth,
+  sidebarWidthBounds,
+  type SidebarDragResolution,
+} from './AiSidebarResizer'
 import { WorkspaceFileEditorController } from './WorkspaceFileEditorController'
 import { WorkspaceFileTreeController } from './WorkspaceFileTreeController'
+import { AgentSessionHistoryView } from './AgentSessionHistoryView'
+import { getAiAgent } from '../agents'
+import type { AgentSessionHistory, AgentSessionListItem } from '../sessions/AgentSessionHistory'
+import type { ScopedTranslator } from '@/i18n'
+import type { ConfirmModalOptions } from '@/ui/modals/ConfirmModal'
+import { restartAiTerminals } from './restartAiTerminals'
 
 export interface AiRunPaneManagerLike {
   getRuns(): AiRunRecord[]
@@ -131,6 +151,11 @@ export interface AiRunPaneManagerLike {
   isRunExitPersisted?(runId: string): boolean
   getActiveRunForTask(taskPath: string): AiRunRecord | undefined
   stopRun(runId: string): void
+  /** LEV-405: see AiTaskManager.restartTerminals. */
+  canRestartTerminals?(): boolean
+  countLiveTerminals?(): number
+  countLiveTerminalTasks?(): number
+  restartTerminals?(): Promise<void>
   followUp(runId: string, prompt: string): Promise<unknown>
   onChange(
     listener: (record: AiRunRecord, changeType?: AiRunChangeType) => void,
@@ -166,6 +191,17 @@ export interface AiRunPaneManagerLike {
    * surface the shell-unavailable notice instead of spawning.
    */
   startShellSession?(options?: AiShellSessionOptions): AiRunRecord
+  /** False hides the split and + controls (Windows). Absent keeps them. */
+  supportsShellSessions?(): boolean
+  /** The past agent sessions of the vault's folder (the session history). */
+  getSessionHistory?(): { history: AgentSessionHistory; folder: string } | undefined
+  /** Whether a past session can be resumed here (it opens in a terminal). */
+  supportsSessionResume?(): boolean
+  /** Settles supportsSessionResume() (the Windows ConPTY probe). */
+  settleSessionResumeSupport?(): Promise<void>
+  settleShellSessionSupport?(): Promise<void>
+  /** Resume a past agent session in a new terminal tab. */
+  resumeAgentSession?(options: AiSessionResumeOptions): Promise<AiRunRecord>
   /**
    * Single-provider registration used by the manager to read a terminal
    * run's live xterm buffer when its log note is composed at run exit; the
@@ -180,7 +216,7 @@ export interface AiRunPaneManagerLike {
 }
 
 export interface AiRunPaneControllerHost {
-  tv: (key: string, fallback: string, vars?: Record<string, string | number>) => string
+  tv: ScopedTranslator<'taskChuteView'>
   manager: AiRunPaneManagerLike
   /** Adapter factory; tests substitute a fake so jsdom never loads xterm */
   createTerminalAdapter: TerminalViewAdapterFactory
@@ -199,6 +235,16 @@ export interface AiRunPaneControllerHost {
    * persistence failure can never leave the PTY alive.
    */
   onStopAndCloseTaskRun?: (record: AiRunRecord) => void
+  /**
+   * A run was shown in the pane, also one it opened itself (history, +,
+   * split). The goal tree keeps these to bring them back after a restart.
+   */
+  onRunShown?: (runId: string) => void
+  /**
+   * Stop the timers of the AI tasks running in terminals, as their stop
+   * buttons would, before "Restart terminals" ends them (LEV-405).
+   */
+  stopAiTaskTimersForTerminalRestart?: () => Promise<void>
   /** Reconcile a TaskChute timer when a late broker attach becomes unavailable. */
   onInterruptedTaskRun?: (record: AiRunRecord) => void
   /**
@@ -209,6 +255,12 @@ export interface AiRunPaneControllerHost {
    */
   saveLocalStorage?: (key: string, value: unknown) => void
   loadLocalStorage?: (key: string) => unknown
+  /**
+   * Ask the user before a row's × closes every tab of the row (LEV-383);
+   * resolves true to go ahead. Optional so plain fakes keep working — without
+   * it the row's × closes them at once.
+   */
+  confirm?: (options: ConfirmModalOptions) => Promise<boolean>
 }
 
 /** Live terminal wiring of one terminal-mode run view */
@@ -234,6 +286,8 @@ interface RunView {
   terminal: TerminalBinding | null
   renderedEventCount: number
   lastStatus: AiRunStatus
+  /** Name the row and tab show (runTabLabel); a shell's changes while it runs. */
+  lastLabel: string
   lastOmittedCount: number
   /** Rendered elision marker element (post-overflow in-place updates) */
   elisionEl: HTMLElement | null
@@ -246,6 +300,22 @@ interface RunView {
    * the manager's exit-time snapshot must never read a disposed adapter.
    */
   exitPersisted: boolean
+  /**
+   * Terminal runs only: the element xterm opens in. The run's notice banner
+   * is its sibling below, so a shown banner shrinks this host and xterm
+   * refits to the rows that remain instead of being painted over.
+   */
+  terminalHost: HTMLElement | null
+  /** Banner showing the run's terminal notice, beside (never inside) xterm. */
+  noticeEl: HTMLElement | null
+  /** `seq` of the notice last shown, so each one is shown and announced once. */
+  lastNoticeSeq: number | null
+  /**
+   * The run's own tab was closed while terminals opened beside it were
+   * still open: only its sidebar row remains, leading to them, until the
+   * last of them closes (AiRunRecord.viewClosed).
+   */
+  tabClosed: boolean
 }
 
 /** One side-by-side content panel (tab strip + bodies + selection) */
@@ -302,6 +372,26 @@ const STATUS_FALLBACK_LABELS: Record<AiRunStatus, string> = {
 }
 
 /** Pixel slack when deciding whether the body is pinned to the bottom */
+/** Statuses after which a run's session file has changed for good. */
+const TERMINAL_RUN_STATUSES: ReadonlySet<AiRunStatus> = new Set(['succeeded', 'failed', 'stopped'])
+
+/**
+ * Whether a run's × may be offered: stop-and-close while active, close once
+ * finished. A run in the stopped mid-persist window gets none — its view
+ * auto-closes on 'persisted'.
+ */
+function isClosableStatus(status: AiRunStatus): boolean {
+  return (
+    ACTIVE_STATUSES.has(status) ||
+    status === 'interrupted' ||
+    status === 'succeeded' ||
+    status === 'failed'
+  )
+}
+
+/** What the pane's left sidebar shows: the runs, the workspace files, or past sessions. */
+type SidebarMode = 'runs' | 'files' | 'history'
+
 const SCROLL_PIN_THRESHOLD_PX = 8
 /** Longest serialized tool input rendered inline before truncation */
 const TOOL_INPUT_PREVIEW_LIMIT = 200
@@ -320,27 +410,30 @@ const TERMINAL_CELL_HEIGHT_PX = 17
 /** Horizontal padding/scrollbar allowance inside the terminal body */
 const TERMINAL_HORIZONTAL_INSET_PX = 16
 /**
- * Pane chrome above one panel's terminal body when deriving its height:
- * the pane header (~26px incl. padding and border), the per-panel tab
- * strip (26px min-height + 1px border), the pane borders, plus slack —
- * mirrors styles.css. The composer is hidden for terminal runs, so it is
- * not part of this allowance.
+ * What the pane's share of the view spends above one panel's terminal body
+ * when deriving its height: the splitter (6px), the pane's top and bottom
+ * borders (1px each) and the tab row (25px, its border included), which the
+ * pane's own controls sit on rather than adding a row of their own, plus
+ * slack — mirrors styles.css. The composer is hidden for terminal runs, so it
+ * is not part of this allowance.
  */
-const TERMINAL_VERTICAL_INSET_PX = 64
+const TERMINAL_VERTICAL_INSET_PX = 35
 /**
- * Fixed width of the run sidebar (styles.css .ai-run-pane__sidebar). The
+ * Default width of the run sidebar (styles.css .ai-run-pane__sidebar). The
  * sidebar lives INSIDE the measured host container but not inside the
  * panels area, so every panel-width computation must exclude it; this
  * constant is the fallback when the mounted sidebar cannot be measured
- * (hidden pane, jsdom) — the sidebar is always visible once a run is on
- * screen.
+ * (hidden pane, jsdom) and the user has not dragged a width of their own.
+ * A sidebar the user hid takes no width at all (measureContentWidth counts
+ * it as 0).
  */
-export const RUN_SIDEBAR_WIDTH_PX = 180
+export const RUN_SIDEBAR_WIDTH_PX = AI_SIDEBAR_DEFAULT_WIDTH_PX
 /**
- * Default share of the view height the terminal pane occupies (mirrors
- * styles.css). A drag-resized pane reports its own share instead.
+ * Default share of the view height the terminal pane occupies: half, so the
+ * terminal is usable without dragging (mirrors styles.css). A drag-resized
+ * pane reports its own share instead.
  */
-const TERMINAL_PANE_HEIGHT_RATIO = 0.4
+const TERMINAL_PANE_HEIGHT_RATIO = 0.5
 /** Share of the view height while expanded (mirrors styles.css) */
 const TERMINAL_PANE_EXPANDED_HEIGHT_RATIO = 1
 const TERMINAL_MIN_COLS = 20
@@ -361,6 +454,11 @@ export const SPLIT_MIN_PANEL_WIDTH_PX = 320
 const TERMINAL_CONTAINER_CLASS = 'ai-pane-container--terminal'
 /** Chrome class on the host container while the pane is expanded */
 const EXPANDED_CONTAINER_CLASS = 'ai-pane-container--expanded'
+/**
+ * On the TaskChute view root while the pane is expanded (⤢): full screen is
+ * the whole view, so the date row and the day's comments step aside.
+ */
+const EXPANDED_VIEW_CLASS = 'taskchute-view-root--ai-pane-expanded'
 /** Layout participation class while the pane (or a future artifact) is visible. */
 const VISIBLE_CONTAINER_CLASS = 'ai-pane-container--visible'
 /** Chrome class while the user dragged the splitter to an explicit height */
@@ -369,6 +467,8 @@ const SIZED_CONTAINER_CLASS = 'ai-pane-container--sized'
 const COLLAPSED_CONTAINER_CLASS = 'ai-pane-container--collapsed'
 /** Custom property carrying the drag-resized height (mirrors styles.css) */
 const PANE_HEIGHT_PROPERTY = '--tc-ai-pane-height'
+/** Custom property carrying the drag-resized sidebar width (mirrors styles.css) */
+const SIDEBAR_WIDTH_PROPERTY = '--tc-ai-sidebar-width'
 
 /**
  * Per-device persistence key of the pane's expanded state
@@ -384,6 +484,9 @@ export const AI_PANE_SIDEBAR_COLLAPSED_STORAGE_KEY =
  */
 export const AI_PANE_HEIGHT_RATIO_STORAGE_KEY =
   'taskchute-plus.ai-pane-height-ratio'
+/** Device-local drag-resized sidebar width, in CSS pixels. */
+export const AI_PANE_SIDEBAR_WIDTH_STORAGE_KEY =
+  'taskchute-plus.ai-pane-sidebar-width'
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
@@ -397,13 +500,20 @@ export class AiRunPaneController {
    * which terminal status the run ends with.
    */
   private readonly pendingCloseRunIds = new Set<string>()
+  /** While set, terminals that come up do not take the keyboard (closeRun). */
+  private holdTerminalFocus = false
   private containerEl: HTMLElement | null = null
   private root: HTMLElement | null = null
   private sidebarEl: HTMLElement | null = null
   private sidebarRunsEl: HTMLElement | null = null
   private sidebarFilesEl: HTMLElement | null = null
   private sidebarToggleButton: HTMLButtonElement | null = null
+  private sidebarToolbarEl: HTMLElement | null = null
   private sidebarFilesButton: HTMLButtonElement | null = null
+  private sidebarHistoryButton: HTMLButtonElement | null = null
+  private sidebarHistoryEl: HTMLElement | null = null
+  private sessionHistoryView: AgentSessionHistoryView | null = null
+  private sessionHistoryRefreshTimer: number | null = null
   private workspaceFileTree: WorkspaceFileTreeController | null = null
   private workspaceFileEditor: WorkspaceFileEditorController | null = null
   private fileEditorContainer: HTMLElement | null = null
@@ -432,7 +542,10 @@ export class AiRunPaneController {
   private paneResizer: AiPaneResizer | null = null
   /** Drag-resized height share; null while the stylesheet default applies. */
   private paneHeightRatio: number | null = null
-  private sidebarMode: 'runs' | 'files' = 'runs'
+  private sidebarResizer: AiSidebarResizer | null = null
+  /** Drag-resized sidebar width; null while the stylesheet default applies. */
+  private sidebarWidthPx: number | null = null
+  private sidebarMode: SidebarMode = 'runs'
   private unsubscribe: (() => void) | null = null
   private unregisterSnapshotProvider: (() => void) | null = null
   private readonly unregisterManagedDisposers: Array<() => void> = []
@@ -471,7 +584,18 @@ export class AiRunPaneController {
     const root = container.createDiv({ cls: 'ai-run-pane is-hidden' })
     this.root = root
 
+    // The pane's own controls (▾ at the start -- with the sidebar toggle
+    // after it while the sidebar is hidden -- and ⤢ at the end) lie over the
+    // ends of the tab row instead of taking a row of their own; styles.css
+    // keeps room for them at both ends of that row.
     const header = root.createDiv({ cls: 'ai-run-pane__header' })
+    // No title on screen: the terminal tabs say what the pane is. The name
+    // stays for screen readers -- as text, not an aria-label, which Obsidian
+    // would show as a tooltip over the whole pane.
+    header.createSpan({
+      cls: 'ai-run-pane__title',
+      text: this.host.tv('aiTask.paneTitle', 'AI runs'),
+    })
     const toggleLabel = this.host.tv('aiTask.togglePane', 'Toggle AI run pane')
     const collapseButton = header.createEl('button', {
       cls: 'ai-run-pane__collapse',
@@ -488,12 +612,32 @@ export class AiRunPaneController {
     })
     this.collapseButton = collapseButton
 
-    header.createSpan({
-      cls: 'ai-run-pane__title',
-      text: this.host.tv('aiTask.paneTitle', 'AI runs'),
-    })
     const headerActions = header.createDiv({
       cls: 'ai-run-pane__header-actions',
+    })
+    // One button, put where the sidebar's edge is (placeSidebarToggle): at
+    // the end of the sidebar's toolbar while it is open, right after ▾ once
+    // it is hidden.
+    const sidebarToggleLabel = this.host.tv(
+      'aiTask.toggleSidebar',
+      'Toggle terminal sidebar',
+    )
+    this.sidebarToggleButton = createEl('button', {
+      cls: 'ai-run-pane__sidebar-toggle',
+      attr: {
+        'aria-label': sidebarToggleLabel,
+        title: sidebarToggleLabel,
+        'aria-expanded': 'true',
+      },
+    })
+    setIcon(this.sidebarToggleButton, 'panel-left')
+    this.sidebarToggleButton.addEventListener('click', (event) => {
+      event.stopPropagation()
+      // Like the rest of the collapsed row, it opens the pane first --
+      // wherever it sits (the layout's capture handler covers the sidebar's
+      // toolbar, not the controls lying over the row).
+      if (this.isCollapsed()) this.setCollapsed(false)
+      this.setSidebarCollapsed(!this.sidebarCollapsed, true)
     })
     const expandButton = headerActions.createEl('button', {
       cls: 'ai-run-pane__expand',
@@ -514,27 +658,22 @@ export class AiRunPaneController {
     // NOW PLAYING layout: sidebar (run list) on the left, the panels area
     // (each panel: tab strip + bodies) plus the composer on the right.
     const layout = root.createDiv({ cls: 'ai-run-pane__layout' })
+    // Collapsed, the pane keeps its tab row (and the sidebar's toolbar) on
+    // screen. Anything pressed there -- a tab, ＋, ◫, a sidebar view -- opens
+    // the pane first, so it never acts on bodies nobody can see. Capture runs
+    // before those controls' own handlers.
+    layout.addEventListener(
+      'click',
+      () => {
+        if (this.isCollapsed()) this.setCollapsed(false)
+      },
+      { capture: true },
+    )
     this.sidebarEl = layout.createDiv({ cls: 'ai-run-pane__sidebar' })
     const sidebarToolbar = this.sidebarEl.createDiv({
       cls: 'ai-run-pane__sidebar-toolbar',
     })
-    const sidebarToggleLabel = this.host.tv(
-      'aiTask.toggleSidebar',
-      'Toggle terminal sidebar',
-    )
-    this.sidebarToggleButton = sidebarToolbar.createEl('button', {
-      cls: 'ai-run-pane__sidebar-toggle',
-      attr: {
-        'aria-label': sidebarToggleLabel,
-        title: sidebarToggleLabel,
-        'aria-expanded': 'true',
-      },
-    })
-    setIcon(this.sidebarToggleButton, 'panel-left')
-    this.sidebarToggleButton.addEventListener('click', (event) => {
-      event.stopPropagation()
-      this.setSidebarCollapsed(!this.sidebarCollapsed, true)
-    })
+    this.sidebarToolbarEl = sidebarToolbar
     const filesLabel = this.host.tv('aiTask.files.label', 'Files')
     this.sidebarFilesButton = sidebarToolbar.createEl('button', {
       cls: 'ai-run-pane__sidebar-files',
@@ -547,7 +686,17 @@ export class AiRunPaneController {
     setIcon(this.sidebarFilesButton, 'folder-closed')
     this.sidebarFilesButton.addEventListener('click', (event) => {
       event.stopPropagation()
-      this.setSidebarMode(this.sidebarMode === 'runs' ? 'files' : 'runs')
+      this.setSidebarMode(this.sidebarMode === 'files' ? 'runs' : 'files')
+    })
+    const historyLabel = this.host.tv('aiTask.history.label', 'Session history')
+    this.sidebarHistoryButton = sidebarToolbar.createEl('button', {
+      cls: 'ai-run-pane__sidebar-history',
+      attr: { 'aria-label': historyLabel, title: historyLabel, 'aria-pressed': 'false' },
+    })
+    setIcon(this.sidebarHistoryButton, 'history')
+    this.sidebarHistoryButton.addEventListener('click', (event) => {
+      event.stopPropagation()
+      this.setSidebarMode(this.sidebarMode === 'history' ? 'runs' : 'history')
     })
     this.sidebarRunsEl = this.sidebarEl.createDiv({
       cls: 'ai-run-pane__sidebar-runs',
@@ -559,6 +708,32 @@ export class AiRunPaneController {
     })
     this.sidebarFilesEl = this.sidebarEl.createDiv({
       cls: 'ai-run-pane__sidebar-files-view is-hidden',
+    })
+    this.sidebarHistoryEl = this.sidebarEl.createDiv({
+      cls: 'ai-run-pane__sidebar-history-view ai-session-history is-hidden',
+    })
+    this.sessionHistoryView = new AgentSessionHistoryView(this.sidebarHistoryEl, {
+      tv: this.host.tv,
+      source: () => {
+        const found = this.host.manager.getSessionHistory?.()
+        if (!found) return undefined
+        return {
+          folder: found.folder,
+          // The resume buttons ask whether a terminal runs here; on Windows
+          // that is known once the ConPTY probe has settled.
+          refresh: async () => {
+            await this.host.manager.settleSessionResumeSupport?.()
+            await found.history.refresh()
+            // Ready the folder's conversations for search, in the background.
+            void found.history.prepareSearch(found.folder)
+          },
+          page: (request) => found.history.page(request),
+        }
+      },
+      archive: (item) => this.host.manager.getSessionHistory?.()?.history.archiveSession(item.host, item.id),
+      restore: (item) => this.host.manager.getSessionHistory?.()?.history.restoreSession(item.host, item.id),
+      resume: (item) => void this.resumeSession(item),
+      canResume: () => this.host.manager.supportsSessionResume?.() === true,
     })
     this.workspaceFileTree = new WorkspaceFileTreeController(
       this.sidebarFilesEl,
@@ -590,6 +765,7 @@ export class AiRunPaneController {
       },
     )
     const content = layout.createDiv({ cls: 'ai-run-pane__content' })
+    this.mountSidebarResizer(layout, this.sidebarEl)
     const workarea = content.createDiv({ cls: 'ai-run-pane__workarea' })
     this.panelsEl = workarea.createDiv({ cls: 'ai-run-pane__panels' })
     this.fileEditorContainer = workarea.createDiv({
@@ -598,6 +774,12 @@ export class AiRunPaneController {
     const primary = this.createPanel(null)
     this.focusPanel(primary)
     this.mountComposer(content)
+    // On Windows, whether + and split can run is known once the ConPTY probe
+    // settles; the panels drawn before then get their controls now.
+    void this.host.manager.settleShellSessionSupport?.().then(() => {
+      if (!this.panelsEl) return
+      for (const panel of this.panels) this.renderShellControls(panel)
+    })
 
     // Restore the per-device expanded preference (not a user toggle: nothing
     // is re-persisted).
@@ -609,6 +791,14 @@ export class AiRunPaneController {
       this.host.loadLocalStorage?.(AI_PANE_SIDEBAR_COLLAPSED_STORAGE_KEY) === true,
       false,
     )
+    const storedSidebarWidth = this.host.loadLocalStorage?.(
+      AI_PANE_SIDEBAR_WIDTH_STORAGE_KEY,
+    )
+    if (typeof storedSidebarWidth === 'number' && Number.isFinite(storedSidebarWidth)) {
+      // Clamped to the absolute bounds only: the share cap depends on the
+      // window, and styles.css applies it live.
+      this.applySidebarWidth(clampSidebarWidth(storedSidebarWidth, sidebarWidthBounds(0)), false)
+    }
     const storedHeightRatio = this.host.loadLocalStorage?.(
       AI_PANE_HEIGHT_RATIO_STORAGE_KEY,
     )
@@ -647,7 +837,7 @@ export class AiRunPaneController {
     }
 
     for (const record of this.host.manager.getRuns()) {
-      if (record.status === 'stopped') {
+      if (record.status === 'stopped' && !record.viewClosed) {
         // Stopped runs never regain a view (theirs auto-closed on
         // 'persisted'), and that notification is also the only releaseRun
         // trigger — when it fired with no pane mounted, the record was left
@@ -655,7 +845,8 @@ export class AiRunPaneController {
         // buffers) until plugin unload. The manager refuses to release runs
         // that have not actually exited, so this is safe mid-persist too.
         this.host.manager.releaseRun?.(record.id)
-        continue
+        // One with terminals still open beside it is kept as their row.
+        if (!this.host.manager.getRun(record.id)?.viewClosed) continue
       }
       this.handleChange(record)
     }
@@ -685,8 +876,12 @@ export class AiRunPaneController {
     this.paneResizer?.dispose()
     this.paneResizer = null
     this.paneHeightRatio = null
+    this.sidebarResizer?.dispose()
+    this.sidebarResizer = null
+    this.sidebarWidthPx = null
     this.containerEl?.classList.remove(TERMINAL_CONTAINER_CLASS)
     this.containerEl?.classList.remove(EXPANDED_CONTAINER_CLASS)
+    this.containerEl?.closest('.taskchute-view-root')?.classList.remove(EXPANDED_VIEW_CLASS)
     this.containerEl?.classList.remove(VISIBLE_CONTAINER_CLASS)
     this.containerEl?.classList.remove(SIZED_CONTAINER_CLASS)
     this.containerEl?.classList.remove(COLLAPSED_CONTAINER_CLASS)
@@ -699,6 +894,14 @@ export class AiRunPaneController {
     this.sidebarFilesEl = null
     this.sidebarToggleButton = null
     this.sidebarFilesButton = null
+    this.sidebarHistoryButton = null
+    this.sidebarHistoryEl = null
+    this.sessionHistoryView?.destroy()
+    this.sessionHistoryView = null
+    if (this.sessionHistoryRefreshTimer !== null) {
+      window.clearTimeout(this.sessionHistoryRefreshTimer)
+      this.sessionHistoryRefreshTimer = null
+    }
     this.workspaceFileTree?.dispose()
     this.workspaceFileTree = null
     this.workspaceFileEditor?.dispose()
@@ -722,6 +925,14 @@ export class AiRunPaneController {
     this.sidebarMode = 'runs'
     this.runViews.clear()
     this.pendingCloseRunIds.clear()
+  }
+
+  /** Reveal the pane with the session history in its sidebar (even with no runs). */
+  openSessionHistory(): void {
+    this.revealPane()
+    this.setCollapsed(false)
+    if (this.sidebarCollapsed) this.setSidebarCollapsed(false, true)
+    this.setSidebarMode('history')
   }
 
   /** Reveal the pane, expand it, focus the run's panel, and select the run */
@@ -756,32 +967,93 @@ export class AiRunPaneController {
     this.fitVisibleTerminalViews()
   }
 
-  /** Collapse only the left Vertical Tabs/Files sidebar to a 24px icon rail. */
+  /** Hide only the left Vertical Tabs/Files sidebar; its toggle stays on the tab row. */
   private setSidebarCollapsed(collapsed: boolean, persist: boolean): void {
     this.sidebarCollapsed = collapsed
-    this.root?.classList.toggle('is-sidebar-collapsed', collapsed)
+    this.showSidebarCollapsed(collapsed)
     this.sidebarToggleButton?.setAttribute(
       'aria-expanded',
       collapsed ? 'false' : 'true',
     )
+    this.sidebarResizer?.refresh()
     if (persist) {
       this.host.saveLocalStorage?.(
         AI_PANE_SIDEBAR_COLLAPSED_STORAGE_KEY,
         collapsed,
       )
     }
-    this.ensureVisibleTerminalViews()
+    // The toggle sits on the tab row, which stays while the pane is
+    // collapsed: the bodies are not on screen then, so open no terminal.
+    if (!this.isCollapsed()) this.ensureVisibleTerminalViews()
     this.fitVisibleTerminalViews()
   }
 
-  private setSidebarMode(mode: 'runs' | 'files'): void {
+  private setSidebarMode(mode: SidebarMode): void {
     this.sidebarMode = mode
     const files = mode === 'files'
+    const history = mode === 'history'
     this.root?.classList.toggle('is-files-mode', files)
+    this.root?.classList.toggle('is-history-mode', history)
     this.sidebarFilesButton?.setAttribute('aria-pressed', files ? 'true' : 'false')
-    this.sidebarRunsEl?.classList.toggle('is-hidden', files)
+    this.sidebarHistoryButton?.setAttribute('aria-pressed', history ? 'true' : 'false')
+    this.sidebarRunsEl?.classList.toggle('is-hidden', mode !== 'runs')
     this.sidebarFilesEl?.classList.toggle('is-hidden', !files)
+    this.sidebarHistoryEl?.classList.toggle('is-hidden', !history)
     if (files) this.refreshWorkspaceFiles()
+    if (history) void this.sessionHistoryView?.refresh()
+  }
+
+  /**
+   * Resume a past session from the history in a new terminal tab of the
+   * focused panel. Like a + terminal, the tab joins the task the panel
+   * shows, beside the task's own tab, so it is there again whenever that
+   * task is.
+   */
+  private async resumeSession(item: AgentSessionListItem): Promise<void> {
+    const manager = this.host.manager
+    const found = manager.getSessionHistory?.()
+    if (!found || typeof manager.resumeAgentSession !== 'function') {
+      this.notifyShellError(new AiShellUnavailableError())
+      return
+    }
+    // A CLI asked for a missing id may report success or start afresh: check first.
+    if (!(await found.history.canResume(item))) {
+      new Notice(this.host.tv('aiTask.history.missing', 'This session can no longer be found (its file or folder is gone).'))
+      void this.sessionHistoryView?.refresh()
+      return
+    }
+    const panel = this.getFocusedPanel()
+    if (!panel) return
+    this.focusPanel(panel)
+    const agent = getAiAgent(item.host)
+    const size = this.computeTerminalSize()
+    const parentRunId = this.shellParentRunId(panel)
+    const preexistingRunIds = new Set(this.runViews.keys())
+    try {
+      const record = await manager.resumeAgentSession({
+        host: item.host,
+        sessionId: item.id,
+        cwd: item.cwd,
+        name: `${agent.icon} ${item.title}`,
+        cols: size.cols,
+        rows: size.rows,
+        ...(parentRunId ? { parentRunId } : {}),
+      })
+      if (this.panels.includes(panel)) this.adoptRunIntoPanel(panel, record.id)
+    } catch (error) {
+      this.closeRunViewsCreatedSince(preexistingRunIds)
+      const message = error instanceof Error ? error.message : String(error)
+      new Notice(this.host.tv('aiTask.history.resumeFailed', 'Could not resume the session: {error}', { error: message }))
+    }
+  }
+
+  /** A run ended while the history is shown: its session changed, so list again (once). */
+  private scheduleSessionHistoryRefresh(): void {
+    if (this.sidebarMode !== 'history' || this.sessionHistoryRefreshTimer !== null) return
+    this.sessionHistoryRefreshTimer = window.setTimeout(() => {
+      this.sessionHistoryRefreshTimer = null
+      if (this.sidebarMode === 'history') void this.sessionHistoryView?.refresh()
+    }, 500)
   }
 
   private refreshWorkspaceFiles(): void {
@@ -927,9 +1199,132 @@ export class AiRunPaneController {
       measuredSidebar > 0
         ? measuredSidebar
         : this.sidebarCollapsed
-          ? 24
-          : RUN_SIDEBAR_WIDTH_PX
+          ? 0
+          : (this.sidebarWidthPx ?? RUN_SIDEBAR_WIDTH_PX)
     return Math.max(0, totalWidth - sidebarWidth)
+  }
+
+  /**
+   * Splitter on the sidebar's right edge. Dragging previews the width (and,
+   * past the snap point, the closed sidebar) without persisting anything;
+   * only the settled gesture is written, through the same paths the toggle
+   * and the stored width use. Previews never refit on their own (the
+   * adapters' debounced ResizeObserver still follows a drag that pauses);
+   * the settled gesture refits at once.
+   */
+  private mountSidebarResizer(layout: HTMLElement, sidebar: HTMLElement): void {
+    this.sidebarResizer = new AiSidebarResizer({
+      sidebar,
+      label: this.host.tv('aiTask.resizeSidebar', 'Resize terminal sidebar'),
+      // Split panels keep the width a split demands of them (canSplit): the
+      // sidebar may not take it back by growing.
+      getBounds: () => {
+        const panelCount = this.getVisiblePanels().length
+        return sidebarWidthBounds(
+          layout.clientWidth,
+          panelCount > 1 ? panelCount * SPLIT_MIN_PANEL_WIDTH_PX : 0,
+        )
+      },
+      getWidth: () =>
+        sidebar.offsetWidth > 0
+          ? sidebar.offsetWidth
+          : (this.sidebarWidthPx ?? RUN_SIDEBAR_WIDTH_PX),
+      isCollapsed: () => this.sidebarCollapsed,
+      onPreview: (resolution) => this.previewSidebar(resolution),
+      onCommit: (resolution) => this.commitSidebar(resolution),
+      onCancel: () => this.endSidebarPreview(),
+      onReset: () => {
+        if (this.sidebarCollapsed) this.setSidebarCollapsed(false, true)
+        this.applySidebarWidth(null, true)
+      },
+      onToggle: () => this.setSidebarCollapsed(!this.sidebarCollapsed, true),
+    })
+  }
+
+  /**
+   * A drag in progress: show where the sidebar would land and nothing more.
+   * The adopted state (sidebarCollapsed, sidebarWidthPx) and the terminals
+   * stay as they are -- a refit per crossing of the snap point would resize
+   * the PTY and redraw a TUI mid-gesture. The settled gesture does both once.
+   */
+  private previewSidebar(resolution: SidebarDragResolution): void {
+    this.showSidebarCollapsed(resolution.collapsed)
+    if (!resolution.collapsed) this.showSidebarWidth(resolution.width)
+  }
+
+  private commitSidebar(resolution: SidebarDragResolution): void {
+    if (resolution.collapsed) {
+      // Opened again later, the sidebar comes back at the width it had
+      // before this gesture, not one the drag passed through.
+      this.showSidebarWidth(this.sidebarWidthPx)
+      if (this.sidebarCollapsed) this.endSidebarPreview()
+      else this.setSidebarCollapsed(true, true)
+      return
+    }
+    // Only a change of state is written: a width drag on an open sidebar
+    // leaves its stored open/closed state alone.
+    if (this.sidebarCollapsed) this.setSidebarCollapsed(false, true)
+    else this.showSidebarCollapsed(false)
+    this.applySidebarWidth(resolution.width, true)
+  }
+
+  /** Put the adopted state back on screen after a drag's previews, and refit. */
+  private endSidebarPreview(): void {
+    this.showSidebarCollapsed(this.sidebarCollapsed)
+    this.showSidebarWidth(this.sidebarWidthPx)
+    this.fitVisibleTerminalViews()
+    this.sidebarResizer?.refresh()
+  }
+
+  /** The sidebar's open/closed look alone, without adopting the state. */
+  private showSidebarCollapsed(collapsed: boolean): void {
+    this.root?.classList.toggle('is-sidebar-collapsed', collapsed)
+    this.placeSidebarToggle(collapsed)
+  }
+
+  /**
+   * Adopt a sidebar width, or `null` to drop back to the stylesheet default
+   * (and the history view's wider one). `persist` is true only for settled
+   * gestures — previews and the mount-time restore must not write.
+   */
+  private applySidebarWidth(width: number | null, persist: boolean): void {
+    const next = width === null || !Number.isFinite(width) ? null : Math.round(width)
+    this.sidebarWidthPx = next
+    this.showSidebarWidth(next)
+    if (persist) {
+      this.host.saveLocalStorage?.(AI_PANE_SIDEBAR_WIDTH_STORAGE_KEY, next)
+      this.fitVisibleTerminalViews()
+    }
+    this.sidebarResizer?.refresh()
+  }
+
+  /** Put a width on screen without adopting it (a drag preview, or undoing one). */
+  private showSidebarWidth(width: number | null): void {
+    const root = this.root
+    if (!root) return
+    root.classList.toggle('is-sidebar-sized', width !== null)
+    if (width === null) {
+      root.style.removeProperty(SIDEBAR_WIDTH_PROPERTY)
+    } else {
+      root.style.setProperty(SIDEBAR_WIDTH_PROPERTY, `${width}px`)
+    }
+  }
+
+  /**
+   * The sidebar toggle sits on the sidebar's edge: the end of the sidebar's
+   * toolbar while it is open, and -- the sidebar gone -- right after ▾ at the
+   * start of the tab row. Moving the button keeps its keyboard focus.
+   */
+  private placeSidebarToggle(collapsed = this.sidebarCollapsed): void {
+    const toggle = this.sidebarToggleButton
+    if (!toggle) return
+    const hadFocus = toggle.ownerDocument.activeElement === toggle
+    if (collapsed) {
+      if (toggle.previousElementSibling !== this.collapseButton) this.collapseButton?.after(toggle)
+    } else if (toggle.parentElement !== this.sidebarToolbarEl) {
+      this.sidebarToolbarEl?.appendChild(toggle)
+    }
+    if (hadFocus) toggle.focus()
   }
 
   private isCollapsed(): boolean {
@@ -1044,7 +1439,7 @@ export class AiRunPaneController {
   /**
    * Build one content panel (tab strip with the +/◫ controls and a bodies
    * element) and insert it after `afterPanel` (or append it). Global pane
-   * actions stay in the AI Runs header rather than belonging to a panel.
+   * actions stay in the pane's own controls rather than belonging to a panel.
    */
   private createPanel(
     afterPanel: PanelView | null,
@@ -1091,28 +1486,8 @@ export class AiRunPaneController {
       }
     })
 
-    const addLabel = this.host.tv('aiTask.newShell', 'New terminal session')
-    const addButton = tabstrip.createEl('button', {
-      cls: 'ai-run-pane__add',
-      attr: { 'aria-label': addLabel, title: addLabel },
-    })
-    setIcon(addButton, 'plus')
-    addButton.addEventListener('click', (event) => {
-      event.stopPropagation()
-      this.handleNewShell(panel)
-    })
-
-    const actions = tabstrip.createDiv({ cls: 'ai-run-pane__actions' })
-    const splitLabel = this.host.tv('aiTask.splitPane', 'Split the run pane')
-    const splitButton = actions.createEl('button', {
-      cls: 'ai-run-pane__split',
-      attr: { 'aria-label': splitLabel, title: splitLabel },
-    })
-    setIcon(splitButton, 'columns-2')
-    splitButton.addEventListener('click', (event) => {
-      event.stopPropagation()
-      this.handleSplit(panel)
-    })
+    tabstrip.createDiv({ cls: 'ai-run-pane__actions' })
+    this.renderShellControls(panel)
     panel.bodiesEl = el.createDiv({ cls: 'ai-run-pane__bodies' })
 
     const afterIndex = afterPanel ? this.panels.indexOf(afterPanel) : -1
@@ -1124,6 +1499,42 @@ export class AiRunPaneController {
     this.syncTaskWorkspaceVisibility()
     this.refreshPanelsSplitState()
     return panel
+  }
+
+  /**
+   * + and split, where shell sessions can run. Both only spawn shell
+   * sessions. Idempotent: on Windows the answer is known once the ConPTY
+   * probe settles, so mount() calls this again for every panel then.
+   */
+  private renderShellControls(panel: PanelView): void {
+    if (this.host.manager.supportsShellSessions?.() === false) return
+    const tabstrip = panel.tabsEl.parentElement
+    const actions = tabstrip?.querySelector<HTMLElement>(':scope > .ai-run-pane__actions')
+    if (!tabstrip || !actions || tabstrip.querySelector('.ai-run-pane__add')) return
+
+    const addLabel = this.host.tv('aiTask.newShell', 'New terminal session')
+    const addButton = tabstrip.createEl('button', {
+      cls: 'ai-run-pane__add',
+      attr: { 'aria-label': addLabel, title: addLabel },
+    })
+    tabstrip.insertBefore(addButton, actions)
+    setIcon(addButton, 'plus')
+    addButton.addEventListener('click', (event) => {
+      event.stopPropagation()
+      this.handleNewShell(panel)
+    })
+
+    const splitLabel = this.host.tv('aiTask.splitPane', 'Split the run pane')
+    const splitButton = actions.createEl('button', {
+      cls: 'ai-run-pane__split',
+      attr: { 'aria-label': splitLabel, title: splitLabel },
+    })
+    actions.prepend(splitButton)
+    setIcon(splitButton, 'columns-2')
+    splitButton.addEventListener('click', (event) => {
+      event.stopPropagation()
+      this.handleSplit(panel)
+    })
   }
 
   /**
@@ -1281,9 +1692,11 @@ export class AiRunPaneController {
   /**
    * The reference's canSplitPanel gate: every panel after the split must
    * keep the minimum width. Gated on the sidebar-excluded content width —
-   * the run sidebar takes its fixed share of the container without
-   * shrinking on a split. An unmeasurable width (hidden view, jsdom) never
-   * blocks the split.
+   * the run sidebar keeps whatever width it has (the default, or the one
+   * the user dragged) and does not shrink on a split; once split, dragging
+   * it wider is capped so the panels keep this minimum (mountSidebarResizer's
+   * getBounds). An unmeasurable width (hidden view, jsdom) never blocks the
+   * split.
    */
   private canSplit(): boolean {
     const width = this.measureContentWidth()
@@ -1391,10 +1804,7 @@ export class AiRunPaneController {
       contextPanel.selectedRunId !== null
         ? manager.getRun(contextPanel.selectedRunId)
         : undefined
-    const parentRunId =
-      contextRecord?.host === 'shell'
-        ? (contextRecord.parentRunId ?? contextRecord.id)
-        : contextRecord?.id
+    const parentRunId = this.shellParentRunId(contextPanel)
     return manager.startShellSession({
       cols: size.cols,
       rows: size.rows,
@@ -1402,6 +1812,22 @@ export class AiRunPaneController {
       ...(contextRecord?.cwd ? { cwd: contextRecord.cwd } : {}),
       ...(parentRunId ? { parentRunId } : {}),
     })
+  }
+
+  /**
+   * The run a new terminal opened from this panel (+, split, or a resumed
+   * session) belongs to: the one whose tab set the panel shows. With a
+   * terminal selected, that is the terminal's owner (or the terminal itself,
+   * when it has none); with nothing selected, there is none.
+   */
+  private shellParentRunId(panel: PanelView): string | undefined {
+    const record =
+      panel.selectedRunId !== null
+        ? this.host.manager.getRun(panel.selectedRunId)
+        : undefined
+    return record?.host === 'shell'
+      ? (record.parentRunId ?? record.id)
+      : record?.id
   }
 
   /**
@@ -1417,6 +1843,8 @@ export class AiRunPaneController {
       panel.bodiesEl.appendChild(view.body)
     }
     this.selectRunInPanel(panel, runId)
+    // History, +, and split land here, not in showRunInFocusedPanel: the host remembers these too.
+    this.host.onRunShown?.(runId)
   }
 
   private notifyShellError(error: unknown): void {
@@ -1464,23 +1892,29 @@ export class AiRunPaneController {
     if (record.status === 'interrupted' && record.host !== 'shell') {
       this.host.onInterruptedTaskRun?.(record)
     }
+    if (TERMINAL_RUN_STATUSES.has(record.status)) this.scheduleSessionHistoryRefresh()
     const existing = this.runViews.get(record.id)
     if (!existing) {
       // Stopped runs never (re)gain a view: their view auto-closed at
       // persist time, and a mount replay of the manager's records must not
-      // resurrect it.
-      if (record.status === 'stopped') return
+      // resurrect it — except as the row of the terminals beside it.
+      if (record.status === 'stopped' && !record.viewClosed) return
       this.createRunView(record)
       this.updateComposerState()
       return
     }
-    if (existing.lastStatus !== record.status) {
-      existing.lastStatus = record.status
-      // A resumed run's next exit starts a fresh persist chain.
-      if (ACTIVE_STATUSES.has(record.status)) existing.exitPersisted = false
+    const label = runTabLabel(record, this.runTabFallbackLabels())
+    if (existing.lastStatus !== record.status || existing.lastLabel !== label) {
+      if (existing.lastStatus !== record.status) {
+        existing.lastStatus = record.status
+        // A resumed run's next exit starts a fresh persist chain.
+        if (ACTIVE_STATUSES.has(record.status)) existing.exitPersisted = false
+      }
+      existing.lastLabel = label
       this.refreshRunRow(existing, record)
       this.refreshTabsShowingRun(record.id)
     }
+    this.renderTerminalNotice(existing, record, true)
     if (!existing.isTerminal) {
       this.scheduleEventSync(record.id)
     }
@@ -1526,9 +1960,23 @@ export class AiRunPaneController {
   }
 
   /**
-   * × entry point shared by the sidebar row and the content tab: an ACTIVE
-   * run is stopped first and its view closes when 'persisted' arrives (the
-   * exit-time snapshot must be read from a live adapter); a run already in
+   * The × of a finished run's tab, asked from outside the pane (the
+   * obsidian://taskchute entry, LEV-459). An active run is left alone: this
+   * closes, it never stops. False when the pane does not show the run.
+   */
+  closeFinishedRun(runId: string): boolean {
+    const view = this.runViews.get(runId)
+    if (!view) return false
+    const status = this.host.manager.getRun(runId)?.status ?? view.lastStatus
+    if (!ACTIVE_STATUSES.has(status)) this.requestCloseRun(runId)
+    return true
+  }
+
+  /**
+   * × entry point of a content tab, and of each tab the row's × closes
+   * (requestCloseRow): an ACTIVE run is stopped first and its view closes
+   * when 'persisted' arrives (the exit-time snapshot must be read from a
+   * live adapter); a run already in
    * any final-status-but-mid-persist window waits for that same notification;
    * finished runs close immediately only after their persist chain completed.
    */
@@ -1563,45 +2011,129 @@ export class AiRunPaneController {
    * while a secondary panel unsplits. The pane hides again (the
    * pre-first-run state) when no runs remain. Used by the 'persisted'
    * teardown and the × of finished runs.
+   *
+   * Terminals opened beside the run (+, split, resumed) are left open. A task
+   * run with any of them keeps its sidebar row, which leads to them, until
+   * the last of them closes; only its own tab goes.
    */
   private closeRun(runId: string): void {
+    const parentRunId = this.host.manager.getRun(runId)?.parentRunId
+    // Whatever terminal comes up in its place leaves the keyboard where it
+    // is when it is somewhere outside this pane: a close that came on its
+    // own (the run stopped, its log was written) must not pull typing out of
+    // a note into a terminal.
+    const held = this.holdTerminalFocus
+    this.holdTerminalFocus = held || this.keyboardIsElsewhere()
+    try {
+      this.closeRunView(runId)
+      // A closed task has no workspace to come back to.
+      if (!this.runViews.has(runId)) this.taskWorkspaceStates.delete(runId)
+      // The last terminal beside a closed tab takes its row with it.
+      if (
+        parentRunId !== undefined &&
+        this.runViews.get(parentRunId)?.tabClosed === true &&
+        !this.hasChildRunViews(parentRunId)
+      ) {
+        this.closeRun(parentRunId)
+      }
+    } finally {
+      this.holdTerminalFocus = held
+    }
+  }
+
+  /**
+   * The task on screen closed and another task comes up: the switch a click
+   * on its row makes — its workspace, remembered tab, split panels and
+   * terminals, even ones never shown since the pane was built (LEV-384).
+   */
+  private moveOnToTask(
+    panel: PanelView,
+    fallbackRunId: string,
+    taskScopeRunId: string,
+  ): void {
+    if (this.runViews.get(taskScopeRunId)?.row) {
+      this.showRunInFocusedPanel(taskScopeRunId)
+      return
+    }
+    // A workspace with no row to click is selected directly: terminals whose
+    // task was not restored with them, for one.
+    this.selectRunInPanel(panel, fallbackRunId)
+    if (!this.isCollapsed()) this.ensureVisibleTerminalViews()
+  }
+
+  /** Whether the keyboard is in something outside this pane (a note, say). */
+  private keyboardIsElsewhere(): boolean {
+    const doc = this.root?.ownerDocument
+    const activeElement = doc?.activeElement ?? null
+    return (
+      activeElement !== null &&
+      activeElement !== doc?.body &&
+      this.root?.contains(activeElement) !== true
+    )
+  }
+
+  /** closeRun for the run itself; its parent's row is closeRun's to close. */
+  private closeRunView(runId: string): void {
     const view = this.runViews.get(runId)
     if (!view) return
-    const ownedShellRunIds = this.host.manager
-      .getRuns()
-      .filter((record) => record.parentRunId === runId)
-      .map((record) => record.id)
-    for (const ownedRunId of ownedShellRunIds) {
-      this.requestCloseRun(ownedRunId)
-    }
+    const keepsRow = view.row !== null && this.hasChildRunViews(runId)
+    if (keepsRow && view.tabClosed) return
+    const panel = this.getPanel(view.panelId)
+    const tabsBefore = panel ? this.panelTabRunIds(panel) : []
+    const closedRecord = this.host.manager.getRun(runId)
+    const closedScopeRunId = closedRecord ? this.getTaskScopeRunId(closedRecord) : null
     this.disposeTerminalBinding(view)
-    view.row?.remove()
-    view.body.remove()
-    this.runViews.delete(runId)
     this.pendingCloseRunIds.delete(runId)
     this.pendingEventSyncRunIds.delete(runId)
     // The view is gone for good: drop the run's record from the manager so a
     // later pane remount does not resurrect the closed run (the manager
     // refuses to release still-active runs, so a rollback of a mid-dispatch
-    // failure can call this unconditionally).
+    // failure can call this unconditionally). The manager keeps it, marked
+    // viewClosed, while terminals opened beside it remain.
     this.host.manager.releaseRun?.(runId)
-
-    const panel = this.getPanel(view.panelId)
-    if (panel?.taskRunId === runId) {
-      panel.taskRunId = null
-      this.ensurePanelTaskSlot(panel)
+    if (keepsRow) {
+      view.tabClosed = true
+      const record = this.host.manager.getRun(runId)
+      if (record) this.refreshRunRow(view, record)
+    } else {
+      view.row?.remove()
+      view.body.remove()
+      this.runViews.delete(runId)
+      if (panel?.taskRunId === runId) {
+        panel.taskRunId = null
+        this.ensurePanelTaskSlot(panel)
+      }
     }
+
     if (panel) this.refreshContentTab(panel)
     if (panel && panel.selectedRunId === runId) {
       panel.selectedRunId = null
+      // The task slot, when the strip lists it: the closed run's task, or
+      // the next task once a closed task handed the slot on
+      // (ensurePanelTaskSlot).
+      const remaining = this.panelTabRunIds(panel)
       let fallbackRunId =
         panel.taskRunId !== null &&
+        remaining.includes(panel.taskRunId) &&
         this.runViews.get(panel.taskRunId)?.panelId === panel.id
           ? panel.taskRunId
           : undefined
       if (fallbackRunId === undefined) {
+        // The tab beside the closed one, the right one first.
+        const at = tabsBefore.indexOf(runId)
+        fallbackRunId = [
+          ...tabsBefore.slice(at + 1),
+          ...tabsBefore.slice(0, Math.max(at, 0)).reverse(),
+        ].find((id) => remaining.includes(id))
+      }
+      // Another task only once the closed run's task has no tab left here
+      // or in another panel; while it has, the panels below merge instead.
+      if (
+        fallbackRunId === undefined &&
+        (closedScopeRunId === null || !this.scopeHasTabs(closedScopeRunId))
+      ) {
         for (const [id, other] of this.runViews) {
-          if (other.panelId === panel.id) fallbackRunId = id
+          if (other.panelId === panel.id && !other.tabClosed) fallbackRunId = id
         }
       }
       if (fallbackRunId !== undefined) {
@@ -1609,6 +2141,16 @@ export class AiRunPaneController {
         const fallbackTaskScopeRunId = fallbackRecord
           ? this.getTaskScopeRunId(fallbackRecord)
           : null
+        if (
+          this.isPanelVisible(panel) &&
+          fallbackTaskScopeRunId !== null &&
+          fallbackTaskScopeRunId !== this.activeTaskScopeRunId &&
+          closedScopeRunId !== null &&
+          closedScopeRunId === this.activeTaskScopeRunId
+        ) {
+          this.moveOnToTask(panel, fallbackRunId, fallbackTaskScopeRunId)
+          return
+        }
         const mayActivateWorkspace =
           this.isPanelVisible(panel) &&
           fallbackTaskScopeRunId === this.activeTaskScopeRunId
@@ -1637,7 +2179,8 @@ export class AiRunPaneController {
       while (this.panels.length > 1) {
         this.closePanel(this.panels[this.panels.length - 1])
       }
-      if (!this.workspaceFileEditor?.hasOpenFiles()) {
+      // The history stays open with no runs: it is where they start from.
+      if (!this.workspaceFileEditor?.hasOpenFiles() && this.sidebarMode !== 'history') {
         this.root?.classList.add('is-hidden')
       }
       const primary = this.getPrimaryPanel()
@@ -1657,10 +2200,13 @@ export class AiRunPaneController {
     const target = isShell ? this.getFocusedPanel() : this.getPrimaryPanel()
     if (!sidebarEl || !target) return
 
-    const row = isShell
+    // Tasks have a row; so do terminals opened with no task to sit beside
+    // (LEV-385). Those opened beside a run show under that run's row.
+    const ownsRow = !isShell || record.parentRunId === undefined
+    const row = !ownsRow
       ? null
       : sidebarEl.createDiv({
-          cls: 'ai-run-pane__run',
+          cls: isShell ? 'ai-run-pane__run ai-run-pane__run--shell' : 'ai-run-pane__run',
           attr: {
             role: 'tab',
             tabindex: '-1',
@@ -1709,11 +2255,12 @@ export class AiRunPaneController {
         try {
           this.host.manager.sendTerminalInput(
             record.id,
-            formatWorkspacePathForTerminal(path),
+            formatWorkspacePathForTerminal(path, { windows: Platform.isWin }),
           )
           this.runViews.get(record.id)?.terminal?.adapter.focus()
         } catch {
-          // Invalid drag payloads (notably NUL) are ignored, never executed.
+          // Invalid drag payloads (notably NUL, or a backslash off Windows)
+          // are ignored, never executed.
         }
       })
     }
@@ -1726,6 +2273,7 @@ export class AiRunPaneController {
       terminal: null,
       renderedEventCount: 0,
       lastStatus: record.status,
+      lastLabel: runTabLabel(record, this.runTabFallbackLabels()),
       lastOmittedCount: record.omittedEventCount ?? 0,
       elisionEl: null,
       elisionIndex: -1,
@@ -1736,11 +2284,21 @@ export class AiRunPaneController {
       exitPersisted:
         this.host.manager.isRunExitPersisted?.(record.id) ??
         !ACTIVE_STATUSES.has(record.status),
+      terminalHost: isTerminal
+        ? body.createDiv({ cls: 'ai-run-pane__terminal-host' })
+        : null,
+      noticeEl: null,
+      lastNoticeSeq: null,
+      // At a remount: a run whose tab was closed comes back as its row only.
+      tabClosed: record.viewClosed === true,
     }
     this.runViews.set(record.id, view)
-    if (!isShell && target.taskRunId === null) {
+    // A notice the record already carried (e.g. at a pane remount) is shown
+    // but not announced again.
+    this.renderTerminalNotice(view, record, false)
+    if (!isShell && !view.tabClosed && target.taskRunId === null) {
       target.taskRunId = record.id
-      target.taskScopeRunId = record.id
+      if (!this.showsTerminalRowScope(target)) target.taskScopeRunId = record.id
     }
     this.refreshRunRow(view, record)
     if (!isTerminal) {
@@ -1748,7 +2306,7 @@ export class AiRunPaneController {
     }
 
     this.revealPane()
-    if (target.selectedRunId === null) {
+    if (target.selectedRunId === null && !view.tabClosed) {
       this.selectRunInPanel(target, record.id)
     } else {
       this.refreshContentTab(target)
@@ -1798,6 +2356,101 @@ export class AiRunPaneController {
     target.focus()
   }
 
+  private runTabFallbackLabels(): RunTabFallbackLabels {
+    return {
+      terminal: this.host.tv('aiTask.contentTab.terminal', 'Terminal'),
+      untitled: this.host.tv('aiTask.tabUntitled', 'Untitled run'),
+    }
+  }
+
+  /**
+   * Show what the manager knows about the terminal's machinery (why it
+   * failed, a lost connection, dropped input) as a dismissible banner below
+   * the terminal, and announce each new one with an Obsidian Notice unless it
+   * is quiet (a run restored at startup). The banner takes its own row, so
+   * xterm refits above it rather than losing its last rows under it. It is
+   * deliberately not written into xterm: a full-screen TUI would paint over
+   * it, and the text would replay with the terminal after a reload. A notice
+   * cleared from the record (the run ended normally) removes the banner.
+   */
+  private renderTerminalNotice(
+    view: RunView,
+    record: AiRunRecord,
+    announce: boolean,
+  ): void {
+    const notice = record.terminalNotice
+    if (!notice) {
+      view.noticeEl?.remove()
+      view.noticeEl = null
+      view.lastNoticeSeq = null
+      return
+    }
+    if (view.lastNoticeSeq === notice.seq) return
+    view.lastNoticeSeq = notice.seq
+    view.noticeEl?.remove()
+    const banner = view.body.createDiv({
+      cls: 'ai-run-pane__terminal-notice',
+      attr: { role: 'status', 'data-kind': notice.kind },
+    })
+    banner.createSpan({
+      cls: 'ai-run-pane__terminal-notice-text',
+      text: notice.message,
+    })
+    this.renderRestartTerminalsButton(banner, notice)
+    const dismissLabel = this.host.tv('aiTask.dismissNotice', 'Dismiss')
+    const dismiss = banner.createEl('button', {
+      cls: 'clickable-icon ai-run-pane__terminal-notice-close',
+      attr: { 'aria-label': dismissLabel, title: dismissLabel },
+    })
+    setIcon(dismiss, 'x')
+    dismiss.addEventListener('click', (event) => {
+      event.stopPropagation()
+      banner.remove()
+      if (view.noticeEl === banner) view.noticeEl = null
+    })
+    view.noticeEl = banner
+    if (announce && notice.quiet !== true) new Notice(notice.message)
+  }
+
+  /**
+   * The way out of a broker that can no longer start terminals (LEV-405):
+   * a new one starts once every terminal has ended.
+   */
+  private renderRestartTerminalsButton(
+    banner: HTMLElement,
+    notice: NonNullable<AiRunRecord['terminalNotice']>,
+  ): void {
+    const manager = this.host.manager
+    if (
+      notice.restartable !== true ||
+      manager.canRestartTerminals?.() !== true ||
+      !manager.countLiveTerminals ||
+      !manager.restartTerminals
+    ) {
+      return
+    }
+    const button = banner.createEl('button', {
+      cls: 'mod-cta ai-run-pane__terminal-notice-action',
+      text: this.host.tv('aiTask.restartTerminals.button', 'Restart terminals'),
+    })
+    button.addEventListener('click', (event) => {
+      event.stopPropagation()
+      button.disabled = true
+      void restartAiTerminals(
+        {
+          countLiveTerminals: () => manager.countLiveTerminals?.() ?? 0,
+          countLiveTerminalTasks: () => manager.countLiveTerminalTasks?.() ?? 0,
+          restartTerminals: () => manager.restartTerminals?.() ?? Promise.resolve(),
+        },
+        // Without a way to ask, running terminals are never ended unasked.
+        this.host.confirm ?? (() => Promise.resolve(false)),
+        this.host.stopAiTaskTimersForTerminalRestart,
+      ).finally(() => {
+        button.disabled = false
+      })
+    })
+  }
+
   /** Rebuild one sidebar row (status dot, truncated name, × control) */
   private refreshRunRow(view: RunView, record: AiRunRecord): void {
     const row = view.row
@@ -1812,51 +2465,141 @@ export class AiRunPaneController {
       cls: `ai-run-pane__run-dot ai-run-pane__run-dot--${record.status}`,
       attr: { title: statusLabel },
     })
-    const name =
-      record.taskName.trim().length > 0
-        ? record.taskName
-        : this.host.tv('aiTask.tabUntitled', 'Untitled run')
+    const name = runTabLabel(record, this.runTabFallbackLabels())
     row.createSpan({
       cls: 'ai-run-pane__run-name',
       text: name,
       attr: { title: name },
     })
-    this.appendCloseControl(row, record, 'ai-run-pane__run-close')
+    this.appendRowCloseControl(row, view, record)
+  }
+
+  /**
+   * The row's ×: after the user confirms, it closes every tab of the row —
+   * the task's own and the terminals opened beside it (+, split, resumed) —
+   * and the row goes with the last of them (LEV-383). A row whose own tab is
+   * already closed keeps it for the tabs that remain.
+   */
+  private appendRowCloseControl(
+    row: HTMLElement,
+    view: RunView,
+    record: AiRunRecord,
+  ): void {
+    if (!view.tabClosed && !isClosableStatus(record.status)) return
+    const label =
+      record.host === 'shell'
+        ? this.host.tv('aiTask.closeRow.terminalLabel', "Close all of this row's tabs")
+        : this.host.tv('aiTask.closeRow.label', "Close all of this task's tabs")
+    const button = row.createEl('button', {
+      cls: 'ai-run-pane__run-close',
+      attr: { 'aria-label': label, title: label },
+    })
+    setIcon(button, 'x')
+    button.addEventListener('click', (event) => {
+      event.stopPropagation()
+      void this.requestCloseRow(record.id)
+    })
+  }
+
+  /** The row's ×, once the user says yes: close each tab of the row. */
+  private async requestCloseRow(runId: string): Promise<void> {
+    const tabRunIds = this.rowTabRunIds(runId)
+    if (tabRunIds.length === 0) {
+      // A row left with no tab to show (its last one went while this pane
+      // was not listening, e.g. unmounted or in another leaf) just goes.
+      if (this.runViews.get(runId)?.tabClosed) this.closeRun(runId)
+      return
+    }
+    if (this.host.confirm) {
+      const confirmed = await this.host.confirm(
+        this.closeRowConfirmOptions(runId, tabRunIds),
+      )
+      if (!confirmed) return
+    }
+    // Whatever closed while the dialog was open is skipped.
+    for (const tabRunId of this.rowTabRunIds(runId)) {
+      this.requestCloseRun(tabRunId)
+    }
+  }
+
+  /**
+   * The tabs a row stands for, wherever they are shown: the task's own
+   * (unless closed) and the terminals opened beside it.
+   */
+  private rowTabRunIds(runId: string): string[] {
+    const view = this.runViews.get(runId)
+    if (!view) return []
+    const runIds = view.tabClosed ? [] : [runId]
+    for (const childRunId of this.runViews.keys()) {
+      if (this.host.manager.getRun(childRunId)?.parentRunId === runId) {
+        runIds.push(childRunId)
+      }
+    }
+    return runIds
+  }
+
+  private closeRowConfirmOptions(
+    runId: string,
+    tabRunIds: string[],
+  ): ConfirmModalOptions {
+    const labels = this.runTabFallbackLabels()
+    const record = this.host.manager.getRun(runId)
+    const name = record ? runTabLabel(record, labels) : ''
+    let anyRunning = false
+    const tabLines = tabRunIds.map((tabRunId) => {
+      const tab = this.host.manager.getRun(tabRunId)
+      const tabName = tab ? runTabLabel(tab, labels) : tabRunId
+      if (!tab || !ACTIVE_STATUSES.has(tab.status)) {
+        return this.host.tv('aiTask.closeRow.tab', '• {name}', { name: tabName })
+      }
+      anyRunning = true
+      return this.host.tv('aiTask.closeRow.runningTab', '• {name} (running)', { name: tabName })
+    })
+    const count = tabRunIds.length
+    const summary =
+      count > 1
+        ? this.host.tv(
+            'aiTask.closeRow.messageMany',
+            "This closes all {count} of this row's tabs.",
+            { count },
+          )
+        : this.host.tv('aiTask.closeRow.messageOne', "This closes this row's tab.")
+    let description: string | undefined
+    if (record?.host === 'shell') {
+      // A terminal row has no task note to keep.
+      description = anyRunning
+        ? this.host.tv('aiTask.closeRow.stopsRunning', 'Anything running is stopped.')
+        : undefined
+    } else {
+      description = anyRunning
+        ? this.host.tv(
+            'aiTask.closeRow.keepsRunning',
+            'Anything running is stopped. The task note and its run logs are kept.',
+          )
+        : this.host.tv(
+            'aiTask.closeRow.keeps',
+            'The task note and its run logs are kept.',
+          )
+    }
+    return {
+      title: this.host.tv('aiTask.closeRow.title', 'Close "{name}"?', { name }),
+      message: [summary, ...tabLines].join('\n'),
+      description,
+      confirmText: this.host.tv('aiTask.closeRow.confirm', 'Close all'),
+      cancelText: this.host.tv('aiTask.closeRow.cancel', 'Cancel'),
+      destructive: true,
+    }
   }
 
   /**
    * Rebuild one panel's tab strip tab from the panel's SELECTED run (status
-   * dot, content-type label, × control). Hidden while the panel shows
-   * nothing (pre-first-run and post-last-close states).
+   * dot, the run's name — see runTabLabel — and × control). Hidden while the
+   * panel shows nothing (pre-first-run and post-last-close states).
    */
   private refreshContentTab(panel: PanelView): void {
     panel.tabsEl.empty()
 
-    const visibleRunIds: string[] = []
-    if (
-      panel.taskRunId !== null &&
-      panel.taskRunId === panel.taskScopeRunId
-    ) {
-      visibleRunIds.push(panel.taskRunId)
-    }
-    for (const [runId, view] of this.runViews) {
-      if (view.panelId !== panel.id) continue
-      const record = this.host.manager.getRun(runId)
-      if (!record) continue
-      if (
-        record.host === 'shell' &&
-        this.getTaskScopeRunId(record) === panel.taskScopeRunId
-      ) {
-        visibleRunIds.push(runId)
-      }
-    }
-
-    // A panel owns exactly one replaceable top-level AI-task slot. Merely
-    // starting another task adds its Vertical Tab/body, but not another
-    // horizontal tab. Horizontal tabs only multiply through the explicit
-    // + action, whose records use host === 'shell'. Keep the task slot first
-    // even when it was activated after an already-open shell tab.
-    for (const runId of visibleRunIds) {
+    for (const runId of this.panelTabRunIds(panel)) {
       const record = this.host.manager.getRun(runId)
       const view = this.runViews.get(runId)
       if (!record || view?.panelId !== panel.id) continue
@@ -1889,12 +2632,11 @@ export class AiRunPaneController {
         cls: `ai-run-pane__tab-dot ai-run-pane__tab-dot--${record.status}`,
         attr: { title: statusLabel },
       })
+      const label = runTabLabel(record, this.runTabFallbackLabels())
       tab.createSpan({
         cls: 'ai-run-pane__tab-label',
-        text:
-          record.mode === 'terminal'
-            ? this.host.tv('aiTask.contentTab.terminal', 'Terminal')
-            : this.host.tv('aiTask.contentTab.events', 'Events'),
+        text: label,
+        attr: { title: label },
       })
       this.appendCloseControl(
         tab,
@@ -1902,6 +2644,59 @@ export class AiRunPaneController {
         'ai-run-pane__tab-close ai-run-pane__work-tab-close',
       )
     }
+  }
+
+  /**
+   * The runs whose tabs a panel's strip lists, left to right.
+   *
+   * A panel owns exactly one replaceable top-level AI-task slot. Merely
+   * starting another task adds its Vertical Tab/body, but not another
+   * horizontal tab. Horizontal tabs only multiply through the explicit
+   * + action, whose records use host === 'shell'. Keep the task slot first
+   * even when it was activated after an already-open shell tab. A run whose
+   * own tab was closed lists none.
+   */
+  private panelTabRunIds(panel: PanelView): string[] {
+    const runIds: string[] = []
+    if (
+      panel.taskRunId !== null &&
+      panel.taskRunId === panel.taskScopeRunId &&
+      this.runViews.get(panel.taskRunId)?.tabClosed !== true
+    ) {
+      runIds.push(panel.taskRunId)
+    }
+    for (const [runId, view] of this.runViews) {
+      if (view.panelId !== panel.id || view.tabClosed) continue
+      const record = this.host.manager.getRun(runId)
+      if (!record) continue
+      if (
+        record.host === 'shell' &&
+        this.getTaskScopeRunId(record) === panel.taskScopeRunId
+      ) {
+        runIds.push(runId)
+      }
+    }
+    return runIds
+  }
+
+  /** Whether any tab of the task scope `scopeRunId` is open, in any panel. */
+  private scopeHasTabs(scopeRunId: string): boolean {
+    for (const [runId, view] of this.runViews) {
+      if (view.tabClosed) continue
+      const record = this.host.manager.getRun(runId)
+      if (record && this.getTaskScopeRunId(record) === scopeRunId) return true
+    }
+    return false
+  }
+
+  /** Whether a view is open for a terminal opened beside `runId`. */
+  private hasChildRunViews(runId: string): boolean {
+    for (const childRunId of this.runViews.keys()) {
+      if (this.host.manager.getRun(childRunId)?.parentRunId === runId) {
+        return true
+      }
+    }
+    return false
   }
 
   /** WAI-ARIA tablist keyboard navigation for task-slot and + shell tabs. */
@@ -1975,16 +2770,8 @@ export class AiRunPaneController {
     record: AiRunRecord,
     cls: string,
   ): void {
-    const isActive = ACTIVE_STATUSES.has(record.status)
-    if (
-      !isActive &&
-      record.status !== 'interrupted' &&
-      record.status !== 'succeeded' &&
-      record.status !== 'failed'
-    ) {
-      return
-    }
-    const label = isActive
+    if (!isClosableStatus(record.status)) return
+    const label = ACTIVE_STATUSES.has(record.status)
       ? this.host.tv('aiTask.stopAndClose', 'Stop and close run')
       : this.host.tv('aiTask.closeTab', 'Close run tab')
     const button = parent.createEl('button', {
@@ -2007,12 +2794,14 @@ export class AiRunPaneController {
     const view = this.runViews.get(runId)
     const record = this.host.manager.getRun(runId)
     if (!view || !record) return
+    this.host.onRunShown?.(runId)
 
     // A Vertical Tab switches the complete task-local workspace. Its main
     // body is normalized into the shared primary panel; secondary panels
     // with the same scope become visible again, while every other task's
-    // split layout stays mounted but hidden.
-    if (record.host !== 'shell') {
+    // split layout stays mounted but hidden. Terminals opened with no task
+    // switch the same way from their own row, without taking the task slot.
+    if (view.row !== null) {
       const primary = this.getPrimaryPanel()
       if (!primary) return
       if (view.panelId !== primary.id) {
@@ -2030,14 +2819,21 @@ export class AiRunPaneController {
       }
       const stored = this.taskWorkspaceStates.get(runId)
       const storedPrimaryRunId = stored?.primarySelectedRunId
-      primary.taskRunId = runId
+      if (record.host !== 'shell') primary.taskRunId = runId
       primary.taskScopeRunId = runId
+      const storedView = storedPrimaryRunId
+        ? this.runViews.get(storedPrimaryRunId)
+        : undefined
+      // A row whose own tab is closed shows the terminals beside it.
       primary.selectedRunId =
         storedPrimaryRunId &&
-        this.runViews.get(storedPrimaryRunId)?.panelId === primary.id &&
+        storedView?.panelId === primary.id &&
+        !storedView.tabClosed &&
         this.runBelongsToTaskScope(storedPrimaryRunId, runId)
           ? storedPrimaryRunId
-          : runId
+          : view.tabClosed
+            ? (this.panelTabRunIds(primary)[0] ?? null)
+            : runId
 
       const storedFocusedPanel = stored?.focusedPanelId
         ? this.getPanel(stored.focusedPanelId)
@@ -2135,12 +2931,15 @@ export class AiRunPaneController {
    * explicitly pressed + (or split, which creates its own shell panel).
    */
   private ensurePanelTaskSlot(panel: PanelView): void {
+    // While a terminal row's workspace is on screen the slot still holds a
+    // task (LEV-385); repairing the slot must not switch the screen to it.
+    const keepScope = this.showsTerminalRowScope(panel)
     const current = panel.taskRunId
     if (current !== null) {
       const view = this.runViews.get(current)
       const record = this.host.manager.getRun(current)
       if (view?.panelId === panel.id && record?.host !== 'shell') {
-        panel.taskScopeRunId = current
+        if (!keepScope) panel.taskScopeRunId = current
         return
       }
     }
@@ -2151,7 +2950,9 @@ export class AiRunPaneController {
       if (this.host.manager.getRun(runId)?.host === 'shell') continue
       panel.taskRunId = runId
     }
-    if (panel.taskRunId !== null) {
+    if (keepScope) {
+      // The terminal row's workspace stays.
+    } else if (panel.taskRunId !== null) {
       panel.taskScopeRunId = panel.taskRunId
     } else if (panel.selectedRunId !== null) {
       const selectedRecord = this.host.manager.getRun(panel.selectedRunId)
@@ -2164,9 +2965,27 @@ export class AiRunPaneController {
   }
 
   /**
+   * Whether the panel shows the workspace of a terminal opened with no task
+   * (a row of its own, LEV-385): its scope is such a terminal and the
+   * selected tab, in this panel, belongs to it.
+   */
+  private showsTerminalRowScope(panel: PanelView): boolean {
+    const scope = panel.taskScopeRunId
+    const selected = panel.selectedRunId
+    return (
+      scope !== null &&
+      selected !== null &&
+      this.runViews.get(scope)?.row != null &&
+      this.host.manager.getRun(scope)?.host === 'shell' &&
+      this.runViews.get(selected)?.panelId === panel.id &&
+      this.runBelongsToTaskScope(selected, scope)
+    )
+  }
+
+  /**
    * Stable owner key used by the task-local horizontal tab set. Top-level
-   * runs own themselves. A + terminal inherits parentRunId; an orphan shell
-   * (possible through an external quick-launch integration) owns itself.
+   * runs own themselves. A + terminal inherits parentRunId; one opened with
+   * no task owns itself, and has a row of its own (LEV-385).
    */
   private getTaskScopeRunId(record: AiRunRecord): string {
     return record.host === 'shell'
@@ -2175,19 +2994,21 @@ export class AiRunPaneController {
   }
 
   /**
-   * Resolve the one task row represented by the global Vertical Tabs rail.
-   * When the focused panel currently shows an explicit shell tab, retain its
-   * replaceable task slot as the roving target. A shell-only panel falls back
-   * to the first task row so the tablist never has zero keyboard stops.
+   * Resolve the one row represented by the global Vertical Tabs rail: the
+   * row of the workspace the focused panel shows. A terminal opened beside a
+   * run has no row of its own, so its owner's row (the panel's task scope)
+   * stands for it, then the panel's task slot. Otherwise the first row, so
+   * the tablist never has zero keyboard stops.
    */
   private getSelectedSidebarRunId(): string | null {
     const focused = this.getFocusedPanel()
-    const candidates = [focused?.selectedRunId, focused?.taskRunId]
+    const candidates = [
+      focused?.selectedRunId,
+      focused?.taskScopeRunId,
+      focused?.taskRunId,
+    ]
     for (const runId of candidates) {
-      if (!runId) continue
-      const view = this.runViews.get(runId)
-      const record = this.host.manager.getRun(runId)
-      if (view?.row && record?.host !== 'shell') return runId
+      if (runId && this.runViews.get(runId)?.row) return runId
     }
     if (this.activeTaskScopeRunId !== null) {
       const activeView = this.runViews.get(this.activeTaskScopeRunId)
@@ -2246,7 +3067,7 @@ export class AiRunPaneController {
           this.host.manager.resizeTerminal?.(runId, cols, rows)
         }) ?? (() => undefined)
       adapter.open(
-        view.body,
+        view.terminalHost ?? view.body,
         record?.cols ?? DEFAULT_TERMINAL_COLS,
         record?.rows ?? DEFAULT_TERMINAL_ROWS,
       )
@@ -2273,7 +3094,7 @@ export class AiRunPaneController {
         disposeFilePath,
       }
     }
-    if (this.focusedPanelId === panel.id) {
+    if (this.focusedPanelId === panel.id && !this.holdTerminalFocus) {
       view.terminal.adapter.focus()
     }
     view.terminal.adapter.fit?.()
@@ -2354,6 +3175,8 @@ export class AiRunPaneController {
     if (!container) return
     const paneVisible = !this.isHidden()
     const visible = !this.isCollapsed() && paneVisible
+    // With nothing running, the terminal side shows as an empty terminal.
+    this.root?.classList.toggle('is-without-runs', this.runViews.size === 0)
     const anyTerminalOnScreen = this.getVisiblePanels().some(
       (panel) =>
         panel.selectedRunId !== null &&
@@ -2364,6 +3187,7 @@ export class AiRunPaneController {
       anyTerminalOnScreen && visible,
     )
     container.classList.toggle(EXPANDED_CONTAINER_CLASS, this.expanded && visible)
+    container.closest('.taskchute-view-root')?.classList.toggle(EXPANDED_VIEW_CLASS, this.expanded && visible)
     container.classList.toggle(
       SIZED_CONTAINER_CLASS,
       this.paneHeightRatio !== null && !this.isCollapsed(),

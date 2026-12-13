@@ -1,8 +1,8 @@
-import { createAiTaskManager, type AiTaskPluginLike } from '../../../src/features/ai-task'
-import type { TaskChuteSettings } from '../../../src/types'
+import { createAiTaskManager, type AiTaskPluginLike } from '@/features/ai-task'
+import type { TaskChuteSettings } from '@/types'
 import { createFakeLicenseManager } from '../license/fakeLicenseManager'
 
-type FactoryModule = typeof import('../../../src/features/ai-task')
+type FactoryModule = typeof import('@/features/ai-task')
 
 function makePlugin(settings: Partial<TaskChuteSettings> = {}): AiTaskPluginLike {
   return {
@@ -48,7 +48,7 @@ describe('createAiTaskManager gating', () => {
         ...jest.requireActual<Record<string, unknown>>('obsidian'),
         Platform: undefined,
       }))
-      const mod = require('../../../src/features/ai-task') as FactoryModule
+      const mod = require('@/features/ai-task') as FactoryModule
       expect(mod.createAiTaskManager(makePlugin({ aiTaskEnabled: true }))).toBeUndefined()
     })
   })
@@ -59,7 +59,7 @@ describe('createAiTaskManager gating', () => {
         ...jest.requireActual<Record<string, unknown>>('obsidian'),
         Platform: { isDesktop: false, isMobile: true },
       }))
-      const mod = require('../../../src/features/ai-task') as FactoryModule
+      const mod = require('@/features/ai-task') as FactoryModule
       expect(mod.createAiTaskManager(makePlugin())).toBeUndefined()
     })
   })
@@ -70,7 +70,7 @@ describe('createAiTaskManager gating', () => {
         ...jest.requireActual<Record<string, unknown>>('obsidian'),
         Platform: { isDesktop: true, isMobile: false },
       }))
-      const mod = require('../../../src/features/ai-task') as FactoryModule
+      const mod = require('@/features/ai-task') as FactoryModule
       const plugin = makePlugin()
       ;(plugin as { licenseManager?: unknown }).licenseManager = createFakeLicenseManager(false)
       expect(mod.createAiTaskManager(plugin)).toBeUndefined()
@@ -83,7 +83,7 @@ describe('createAiTaskManager gating', () => {
         ...jest.requireActual<Record<string, unknown>>('obsidian'),
         Platform: { isDesktop: true, isMobile: false },
       }))
-      const mod = require('../../../src/features/ai-task') as FactoryModule
+      const mod = require('@/features/ai-task') as FactoryModule
       const plugin = makePlugin()
       delete (plugin as { licenseManager?: unknown }).licenseManager
       // Fails closed: a bootstrap failure must not hand out the paid feature.
@@ -97,7 +97,7 @@ describe('createAiTaskManager gating', () => {
         ...jest.requireActual<Record<string, unknown>>('obsidian'),
         Platform: { isDesktop: true, isMobile: false },
       }))
-      const mod = require('../../../src/features/ai-task') as FactoryModule
+      const mod = require('@/features/ai-task') as FactoryModule
       const manager = mod.createAiTaskManager(makePlugin())
       expect(manager).toBeDefined()
       expect(typeof manager?.startRun).toBe('function')
@@ -115,7 +115,7 @@ describe('createAiTaskManager gating', () => {
         Platform: { isDesktop: true, isMobile: false },
       }))
       jest.doMock(
-        '../../../src/features/ai-task/services/TerminalSessionBroker',
+        '@/features/ai-task/services/TerminalSessionBroker',
         () => ({
           TerminalSessionBrokerClient: class {
             constructor(options: Record<string, unknown>) {
@@ -139,10 +139,10 @@ describe('createAiTaskManager gating', () => {
           },
         }),
       )
-      const mod = require('../../../src/features/ai-task') as FactoryModule
+      const mod = require('@/features/ai-task') as FactoryModule
       const runtimeLease = require(
-        '../../../src/features/ai-task/services/AiTaskRuntimeLease'
-      ) as typeof import('../../../src/features/ai-task/services/AiTaskRuntimeLease')
+        '@/features/ai-task/services/AiTaskRuntimeLease'
+      ) as typeof import('@/features/ai-task/services/AiTaskRuntimeLease')
       const plugin = makePlugin()
       let persistedGeneration: unknown = 41
       ;(plugin.app.vault as unknown as Record<string, unknown>)['adapter'] = {
@@ -190,13 +190,113 @@ describe('createAiTaskManager gating', () => {
     })
   })
 
+  // LEV-404: Windows terminals live in the broker when Node.js is there to run it.
+  test.each([
+    ['a Node.js is found', ['C:\\Program Files\\nodejs\\node.exe'], 'BrokerTerminalDispatcher'],
+    ['no Node.js is found', [], 'TerminalDispatcher'],
+  ])('on Windows, when %s, terminals use the %s', (_label, nodes, expected) => {
+    jest.isolateModules(() => {
+      jest.doMock('obsidian', () => ({
+        ...jest.requireActual<Record<string, unknown>>('obsidian'),
+        Platform: { isDesktop: true, isMobile: false },
+      }))
+      jest.doMock('@/features/ai-task/services/NodeProcessGateway', () => {
+        const actual = jest.requireActual<
+          typeof import('@/features/ai-task/services/NodeProcessGateway')
+        >('@/features/ai-task/services/NodeProcessGateway')
+        class WindowsGateway extends actual.NodeProcessGateway {
+          getPtyTransport() {
+            return 'conpty' as const
+          }
+          isPtySupported() {
+            // The ConPTY probe has not run yet when the manager is built.
+            return false
+          }
+        }
+        return { ...actual, NodeProcessGateway: WindowsGateway }
+      })
+      const locateNodeOnDisk = jest.fn(() => nodes)
+      jest.doMock('@/features/ai-task/services/TerminalSessionBroker', () => ({
+        locateNodeOnDisk,
+        TerminalSessionBrokerClient: class {
+          setRendererLeaseToken(): Promise<void> {
+            return Promise.resolve()
+          }
+          detach(): void {}
+          shutdown(): Promise<void> {
+            return Promise.resolve()
+          }
+        },
+      }))
+      const mod = require('@/features/ai-task') as FactoryModule
+      const runtimeLease = require(
+        '@/features/ai-task/services/AiTaskRuntimeLease'
+      ) as typeof import('@/features/ai-task/services/AiTaskRuntimeLease')
+      const plugin = makePlugin()
+      ;(plugin.app.vault as unknown as Record<string, unknown>)['adapter'] = {
+        getBasePath: () => 'C:\\vault',
+      }
+
+      const created = mod.createAiTaskManager(plugin)
+      const dispatcher = (
+        created as unknown as { deps: { terminal: { dispatcher: object } } }
+      ).deps.terminal.dispatcher
+
+      expect(locateNodeOnDisk).toHaveBeenCalled()
+      expect(dispatcher.constructor.name).toBe(expected)
+      runtimeLease.forgetRetainedAiTaskManager(created as NonNullable<typeof created>)
+      created?.dispose()
+    })
+  })
+
+  // LEV-390: the manager asks this device's approvals before every spawn.
+  test("wires the working-folder check to this device's approvals", () => {
+    jest.isolateModules(() => {
+      jest.doMock('obsidian', () => ({
+        ...jest.requireActual<Record<string, unknown>>('obsidian'),
+        Platform: { isDesktop: true, isMobile: false },
+      }))
+      const mod = require('@/features/ai-task') as FactoryModule
+      const runtimeLease = require(
+        '@/features/ai-task/services/AiTaskRuntimeLease'
+      ) as typeof import('@/features/ai-task/services/AiTaskRuntimeLease')
+      const plugin = makePlugin()
+      const storage = new Map<string, unknown>()
+      ;(plugin.app.vault as unknown as Record<string, unknown>)['adapter'] = {
+        getBasePath: () => '/vault',
+      }
+      ;(plugin.app as unknown as Record<string, unknown>)['loadLocalStorage'] = (key: string) =>
+        storage.get(key)
+      ;(plugin.app as unknown as Record<string, unknown>)['saveLocalStorage'] = (
+        key: string,
+        value: unknown,
+      ) => {
+        storage.set(key, value)
+      }
+
+      const created = mod.createAiTaskManager(plugin)
+      const check = (created as unknown as {
+        deps: { isWorkingFolderAllowed?: (run: { cwd?: string; cwdIsVault: boolean; trust: boolean }) => boolean }
+      }).deps.isWorkingFolderAllowed
+      expect(check).toBeDefined()
+      const elsewhere = { cwd: '/Users/me/x', cwdIsVault: false, trust: false }
+      expect(check?.(elsewhere)).toBe(false)
+      expect(check?.({ cwd: '/vault', cwdIsVault: true, trust: false })).toBe(true)
+      storage.set('taskchute-plus-ai-approved-folders', ['/Users/me/x'])
+      expect(check?.(elsewhere)).toBe(true)
+
+      runtimeLease.forgetRetainedAiTaskManager(created as NonNullable<typeof created>)
+      created?.dispose()
+    })
+  })
+
   test('returns undefined when the path manager lacks AI log paths', () => {
     jest.isolateModules(() => {
       jest.doMock('obsidian', () => ({
         ...jest.requireActual<Record<string, unknown>>('obsidian'),
         Platform: { isDesktop: true, isMobile: false },
       }))
-      const mod = require('../../../src/features/ai-task') as FactoryModule
+      const mod = require('@/features/ai-task') as FactoryModule
       const plugin = makePlugin()
       delete (plugin.pathManager as Record<string, unknown>)['getAiLogsPath']
       expect(mod.createAiTaskManager(plugin)).toBeUndefined()

@@ -1,8 +1,8 @@
-import NavigationController from '../../src/ui/navigation/NavigationController';
-import { t } from '../../src/i18n';
+import NavigationController from '@/ui/navigation/NavigationController';
+import { t, type ScopedKey, type ScopedTranslator, type Variables } from '@/i18n';
 
 type NavigationViewStub = {
-  tv: (key: string, fallback: string, vars?: Record<string, string | number>) => string;
+  tv: ScopedTranslator<'taskChuteView'>;
   app: {
     setting: {
       open: jest.Mock<void, []>;
@@ -22,6 +22,7 @@ type NavigationViewStub = {
     manifest: { id: string };
     settings: {
       recipeFeatureEnabled?: boolean;
+      goalFeatureEnabled?: boolean;
     };
     app?: unknown;
     pathManager: {
@@ -64,7 +65,7 @@ describe('NavigationController', () => {
     }) as unknown as HTMLElement['createEl'];
   }
 
-  function createController(recipeFeatureEnabled = false) {
+  function createController(recipeFeatureEnabled = false, goalFeatureEnabled = false) {
     const registerManagedDomEvent: NavigationViewStub['registerManagedDomEvent'] = jest.fn(
       (target, event, handler) => {
         target.addEventListener(event, handler);
@@ -72,7 +73,7 @@ describe('NavigationController', () => {
     );
 
     const view: NavigationViewStub = {
-      tv: jest.fn((key: string, fallback: string, vars?: Record<string, string | number>) =>
+      tv: jest.fn((key: ScopedKey<'taskChuteView'>, fallback: string, vars?: Variables) =>
         t(`taskChuteView.${key}`, fallback, vars),
       ),
       app: {
@@ -96,6 +97,7 @@ describe('NavigationController', () => {
         manifest: { id: 'taskchute-plus' },
         settings: {
           recipeFeatureEnabled,
+          goalFeatureEnabled,
         },
         app: undefined,
         pathManager: {
@@ -167,11 +169,23 @@ describe('NavigationController', () => {
       'routine',
       'review',
       'log',
-      'recipes',
       'projects',
+      'recipes',
       'settings',
     ]);
     expect(Array.from(container.querySelectorAll('.navigation-nav-label')).map((item) => item.textContent)).toContain('Recipes');
+  });
+
+  test('LEV-426: Goals sits after Log, before Projects and Recipes, only while goals are on', () => {
+    const sections = (goals: boolean) => {
+      const { controller } = createController(true, goals);
+      const container = document.createElement('div');
+      attachCreateEl(container);
+      controller.createNavigationUI(container);
+      return Array.from(container.querySelectorAll('.navigation-nav-item')).map((item) => item.getAttribute('data-section'));
+    };
+    expect(sections(true)).toEqual(['routine', 'review', 'log', 'goals', 'projects', 'recipes', 'settings']);
+    expect(sections(false)).not.toContain('goals');
   });
 
   test('initializeNavigationEventListeners connects overlay handler', () => {
@@ -207,5 +221,21 @@ describe('NavigationController', () => {
     expect(view.navigationState.isOpen).toBe(false);
     expect(view.navigationPanel?.classList.contains('navigation-panel-hidden')).toBe(true);
     expect(view.navigationOverlay?.classList.contains('navigation-overlay-hidden')).toBe(true);
+  });
+
+  test('after a menu item closes the panel, one ☰ opens it again', () => {
+    const { controller, view } = createController();
+    const container = document.createElement('div');
+    attachCreateEl(container);
+    controller.createNavigationUI(container);
+
+    controller.toggleNavigation();
+    // What a menu item (or the overlay) does after it is chosen.
+    controller.closeNavigation();
+    expect(view.navigationState.isOpen).toBe(false);
+
+    controller.toggleNavigation();
+    expect(view.navigationState.isOpen).toBe(true);
+    expect(view.navigationPanel?.classList.contains('navigation-panel-hidden')).toBe(false);
   });
 });

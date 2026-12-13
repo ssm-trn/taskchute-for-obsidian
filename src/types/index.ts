@@ -1,8 +1,11 @@
 import type { Command, Plugin } from "obsidian"
 import { TFile } from "obsidian"
 import type { PathService } from "../services/PathService"
+import type { FolderNameChoices } from "../services/folderNames"
 import type { AiTaskManager } from "../features/ai-task/services/AiTaskManager"
+import type { AiTaskHost } from "../features/ai-task/types"
 import type { LicenseManager } from "../features/license/services/LicenseManager"
+import type { GoalTreeFilter } from "../features/goal/GoalTreeFilter"
 
 // Re-export new typed fields
 export * from "./TaskFields"
@@ -22,6 +25,18 @@ export interface TaskChuteSettings {
   projectsFolder?: string | null // independent; can be unset
   projectTemplatePath?: string | null
   projectTitlePrefix?: string
+  /** How "Projects" opens: TaskChute's own board (default) or a Bases kanban (Obsidian 1.14+). */
+  projectBoardView?: 'board' | 'bases'
+  /** LEV-420: goals (one note per goal, nested by `parent_goal`). Off by default. */
+  goalFeatureEnabled?: boolean
+  /** Folder holding the goal notes; can be unset. */
+  goalsFolder?: string | null
+  /** Put in front of a new goal note's name (" Goal - " by default); shown without it. */
+  goalTitlePrefix?: string
+  /** LEV-495: the goal tree's filter, kept in the settings so every device opens with it. */
+  goalTreeFilter?: GoalTreeFilter
+  /** LEV-458: which spelling (Task / Tasks, …) this vault uses, once decided. */
+  folderNames?: FolderNameChoices
 
   // Legacy (kept for migration/compat; UI should not expose)
   taskFolderPath?: string
@@ -34,7 +49,6 @@ export interface TaskChuteSettings {
   // General
   useOrderBasedSort: boolean
   slotKeys: Record<string, string>
-  languageOverride?: "auto" | "en" | "ja"
 
   // UI/Features
   aiRobotButtonEnabled?: boolean // default false; show robot button if true
@@ -63,15 +77,31 @@ export interface TaskChuteSettings {
   // Collapsible time slots (click header to collapse/expand)
   collapsibleTimeSlots?: boolean
 
+  // The box of the day's comments above the task list (#181); default false
+  dayCommentsEnabled?: boolean
+
+  // A task's comments (while running and after completion), listed under its row (LEV-412, LEV-463); default false
+  rowCommentsEnabled?: boolean
+
   // AI Task (manual CLI runs; desktop only)
   aiTaskEnabled?: boolean // default false; enables the AI Task feature
-  aiTaskRunMode?: 'terminal' | 'headless' // default terminal; win32 uses conversation/headless
+  /**
+   * Not a setting (removed from the settings tab, and dropped when settings
+   * load): runs use the terminal where it can run, else conversation mode.
+   * Only the E2E suite sets 'headless' at runtime, for deterministic runs.
+   */
+  aiTaskRunMode?: 'terminal' | 'headless'
   aiTaskClaudePath?: string // advanced fallback only (empty = cross-platform auto detect)
   aiTaskCodexPath?: string // advanced fallback only (empty = cross-platform auto detect)
+  aiTaskCursorPath?: string // advanced fallback only (empty = cross-platform auto detect)
   aiTaskLogRetentionDays?: number // default 30; run log notes older than this are pruned
+  aiTaskDefaultHost?: AiTaskHost // default 'claude'; the AI a human task becomes when started with AI
+  aiProjectTemplatePath?: string | null // the note a project made with AI starts from (null: the usual project template)
+  aiGoalTemplatePath?: string | null // the note a goal made with AI starts from (null: the usual goal sections)
 
-  // License. The activation code lives here so a synced vault carries the
-  // entitlement; the device-bound token stays in device-local storage.
+  // License: only read, from settings an older version saved. The activation
+  // code now lives on the device beside the token, and is moved there on load
+  // (LEV-389): a synced vault must not carry it to everyone who opens it.
   licenseCode?: string
 }
 
@@ -83,6 +113,18 @@ export interface GoogleCalendarSettings {
 
 export const VIEW_TYPE_TASKCHUTE = "taskchute-view" as const
 export const VIEW_TYPE_PROJECT_BOARD = "taskchute-project-board" as const
+/** LEV-426: the goal tree. */
+export const VIEW_TYPE_GOAL_TREE = "taskchute-goal-tree" as const
+
+/**
+ * Calling convention for `plugin._log?.(...)`.
+ *
+ * Every host interface that accepts the plugin needs this member, and hand
+ * copying it is what let the declarations drift apart: under strictFunctionTypes
+ * a host whose parameter is wider than the implementation's makes the plugin
+ * itself unassignable to that host. One alias keeps them in step.
+ */
+export type PluginLogFn = (level?: string, ...args: unknown[]) => void
 
 /**
  * Obsidian 1.13 added `settings?: unknown` to Plugin and tells subclasses to
@@ -116,7 +158,7 @@ type TaskChutePluginAugment = {
     callback: () => void | Promise<void>,
   ): HTMLElement
   addCommand(command: Command): Command
-  _log?(level?: string, ...args: unknown[]): void
+  _log?: PluginLogFn
   _notify?(message: string, timeout?: number): void
 }
 
@@ -266,6 +308,24 @@ export interface RecipeProgressEntry {
   updatedAt: number
 }
 
+/**
+ * A comment written while working: on the day itself, or on a running task
+ * instance. Kept one per entry with its time, any number per day.
+ */
+export interface DayComment {
+  /** Unique across devices. */
+  id: string
+  /** When it was written (epoch ms); the time shown beside it. */
+  at: number
+  text: string
+  /** Set for a comment on a task instance; absent for a comment on the day. */
+  instanceId?: string
+  /** Last add, rewrite, delete or restore (epoch ms). The newer one wins on merge. */
+  updatedAt: number
+  /** Set while deleted. Kept as a tombstone so the deletion reaches other devices. */
+  deletedAt?: number
+}
+
 export interface DayState {
   hiddenRoutines: HiddenRoutine[]
   deletedInstances: DeletedInstance[]
@@ -283,6 +343,8 @@ export interface DayState {
   ordersMeta?: Record<string, { order: number; updatedAt: number }>
   /** Per-day recipe execution progress, keyed by instanceId::recipePath */
   recipeProgress?: Record<string, RecipeProgressEntry>
+  /** Comments on the day and on its task instances. Absent in older files. */
+  comments?: DayComment[]
 }
 
 export interface MonthlyDayStateFile {
@@ -305,10 +367,12 @@ export type PathManagerLike = Pick<
   | "validatePath"
 > & {
   getRecipeFolderPath?: () => string
+  getGroupFolderPath?: PathService["getGroupFolderPath"]
   // Optional so lightweight test stubs keep compiling; the real PathService
   // implements both and createAiTaskManager checks for them at runtime.
   getAiLogsPath?: () => string
   getAiLogsMonthPath?: (yearMonth: string) => string
+  getAiProjectsPath?: () => string
 }
 
 export interface DayStateServiceAPI {
@@ -326,6 +390,8 @@ export interface DayStateServiceAPI {
   consumeLocalStateWrite?(path: string, content?: string, maxRecordedAt?: number): boolean
   /** Merge local DayState changes with on-disk data and save atomically per month */
   mergeAndSaveMonth?(monthKey: string, localDayStates: Map<string, DayState>): Promise<void>
+  /** Replace a month's day state with a backup's contents (restoring a backup set) */
+  restoreMonth?(monthKey: string, raw: string): Promise<void>
 }
 
 export interface RoutineAliasServiceLike {
@@ -382,6 +448,8 @@ export interface HeatmapExecutionDetail {
   focusLevel?: number
   energyLevel?: number
   executionComment?: string
+  /** The run's instance, which its comments from while it ran are kept under (LEV-412). */
+  instanceId?: string
   project?: string
   projectPath?: string
   isCompleted: boolean

@@ -1,6 +1,9 @@
-import { App, Notice } from 'obsidian'
-import type { TFile } from "obsidian"
-import { t } from "../../i18n"
+import { renderProUpgradePrompt, shouldOfferProUpgrade } from "@/features/license/ui/ProUpgradePrompt"
+import { describeTaskGoalPath } from "@/features/goal/GoalPath"
+import { goalFolderForUi, setNoteGoal } from "@/features/goal/GoalLinks"
+import { ProjectInstructionsProvider } from "@/features/project/instructions/ProjectInstructionsProvider"
+import { App, Notice, TFile } from 'obsidian'
+import { t, type ScopedKey, type ScopedTranslator } from "@/i18n"
 import {
   TaskNameAutocomplete,
   TaskNameSelectionDetail,
@@ -10,49 +13,65 @@ import { createNameModal } from "../components/NameModal"
 import type {
   CreateTaskFileAiTaskOptions,
   TaskCreationService,
-} from "../../features/core/services/TaskCreationService"
-import type { TaskReuseService } from "../../features/core/services/TaskReuseService"
-import { normalizeReminderTime } from "../../features/reminder/services/ReminderFrontmatterService"
-import { isAiTaskFeatureAvailable } from "../../features/ai-task/availability"
-import type { AiTaskHost } from "../../features/ai-task/types"
-import { buildTerminalArgs } from "../../features/ai-task/services/TerminalArguments"
+} from "@/features/core/services/TaskCreationService"
+import type { TaskReuseService } from "@/features/core/services/TaskReuseService"
+import { normalizeReminderTime } from "@/features/reminder/services/ReminderFrontmatterService"
+import { isAiTaskFeatureAvailable } from "@/features/ai-task/availability"
+import {
+  formatAiTaskAmbientDateKey,
+  getSharedAiTaskAmbientScheduleStateStore,
+  resolveAiTaskAmbientIdentity,
+} from "@/features/ai-task/services/AiTaskAmbientScheduleStateStore"
+import { extractTaskIdFromFrontmatter } from "@/services/TaskIdManager"
+import type { AiTaskHost } from "@/features/ai-task/types"
+import { getAiAgent, listAiAgents } from "@/features/ai-task/agents"
+import { buildTerminalArgs } from "@/features/ai-task/services/TerminalArguments"
 import type {
   AiTaskEditService,
   AiTaskEditValue,
-} from "../../features/ai-task/services/AiTaskEditService"
+} from "@/features/ai-task/services/AiTaskEditService"
 import {
-  AI_MODEL_PRESETS,
   AI_REASONING_BUDGETS,
+  isSafeAiModelId,
   buildReasoningArgs,
   getAvailableReasoningModes,
   type AiReasoningBudget,
   type AiReasoningMode,
-} from "../../features/ai-task/config/AiTaskAdvancedOptions"
+} from "@/features/ai-task/config/AiTaskAdvancedOptions"
 import {
   AI_EXEC_MODE_VARIANTS,
+  DEFAULT_AI_EXEC_MODE,
   decodeAiTaskArgs,
-} from "../../features/ai-task/config/AiTaskArgsCodec"
+} from "@/features/ai-task/config/AiTaskArgsCodec"
 import type {
   TaskChutePluginLike,
   TaskNameValidator,
   DeletedInstance,
   TaskInstance,
-} from "../../types"
-import { addMinutesToTime } from "../../utils/date"
+} from "@/types"
+import { addMinutesToTime } from "@/utils/date"
 import {
   WorkingDirectoryHistory,
   normalizeDirectoryPath,
   normalizeDirectoryPathForComparison,
-} from "../../features/ai-task/services/WorkingDirectoryHistory"
-import { ElectronDirectoryPicker } from "../../features/ai-task/services/ElectronDirectoryPicker"
-import { WorkingDirectorySelectController } from "../../features/ai-task/ui/WorkingDirectorySelectController"
+} from "@/features/ai-task/services/WorkingDirectoryHistory"
+import { ElectronDirectoryPicker } from "@/features/ai-task/services/ElectronDirectoryPicker"
+import { WorkingDirectorySelectController } from "@/features/ai-task/ui/WorkingDirectorySelectController"
+import { AiModelCatalog } from "@/features/ai-task/models/AiModelCatalog"
+import { AiModelSelectController } from "@/features/ai-task/ui/AiModelSelectController"
+import { AiTrustFolderControl } from "@/features/ai-task/ui/AiTrustFolderControl"
 import {
-  AI_MODEL_ID_SAFE_PATTERN,
-  AiCustomModelStore,
-} from "../../features/ai-task/models/AiCustomModelStore"
-import { AiModelSelectController } from "../../features/ai-task/ui/AiModelSelectController"
-import type { Recipe, RecipeService } from "../../features/recipe/services/RecipeService"
-import { normalizeRecipeReference } from "../../features/recipe/services/RecipeService"
+  approveFolderOnThisDevice,
+  folderKey,
+  isFolderApprovedOnThisDevice,
+  resolveTaskFolder,
+} from "@/features/ai-task/services/AiFolderConsent"
+import type { RecipeService } from "@/features/recipe/services/RecipeService"
+import { normalizeRecipeReference } from "@/features/recipe/services/RecipeService"
+import { readLinkedGoal } from "@/features/goal/EffectiveGoal"
+import { closeOpenLinkPanel, createLinkRow, type LinkRow } from "./AiTaskLinkRows"
+import { goalCandidates, projectCandidates, recipeCandidates, type RecipeCandidate } from "./aiTaskLinkCandidates"
+import { renderTreeView, type TreeViewNode } from "@/ui/components/tree/TreeView"
 
 export interface DeletedTaskRestoreCandidate {
   entry: DeletedInstance
@@ -72,11 +91,7 @@ interface TaskCreationAdvancedOptions {
 }
 
 export interface TaskCreationControllerHost {
-  tv: (
-    key: string,
-    fallback: string,
-    vars?: Record<string, string | number>,
-  ) => string
+  tv: ScopedTranslator<"taskChuteView">
   getTaskNameValidator: () => TaskNameValidator
   taskCreationService: TaskCreationService
   aiTaskEditService: AiTaskEditService
@@ -104,6 +119,8 @@ export interface TaskCreationControllerHost {
   getAiTaskDefaultWorkingDirectory?: () => string
   getAiTaskWorkingDirectoryCandidates?: () => string[]
   selectAiTaskDirectory?: (defaultPath?: string) => Promise<string | null>
+  /** The task list's human / AI / mixed filter (LEV-396). */
+  getAiTaskBoardView?: () => "human" | "ai" | "mixed"
   recipeService?: RecipeService
 }
 
@@ -111,28 +128,6 @@ type CreationMode = "reuse" | "copy"
 
 /** Human vs AI task selector state of the add-task modal (U3) */
 type TaskType = "human" | "ai"
-
-/** Main-agent cards of the AI mode (only hosts TCO can actually run) */
-const AI_AGENT_CARDS: ReadonlyArray<{
-  host: AiTaskHost
-  icon: string
-  labelKey: string
-  labelFallback: string
-}> = [
-  {
-    host: "claude",
-    // Reference parity: main-agents.ts gives Claude Code the 👑 icon.
-    icon: "👑",
-    labelKey: "addTask.aiAgentClaude",
-    labelFallback: "Claude Code",
-  },
-  {
-    host: "codex",
-    icon: "📜",
-    labelKey: "addTask.aiAgentCodex",
-    labelFallback: "Codex",
-  },
-]
 
 /** Longest prompt head shown inside the live command preview */
 const AI_PREVIEW_PROMPT_HEAD_LIMIT = 40
@@ -156,6 +151,10 @@ interface AiTaskControls {
   setReuseActive(active: boolean): void
   getScheduledTime(): string | undefined
   getAiTaskOptions(): CreateTaskFileAiTaskOptions
+  /** The goal chosen for a new AI task (LEV-421), or null for none. */
+  getGoalPath(): string | null
+  /** The project chosen for a new AI task, or null for none. */
+  getProjectPath(): string | null
   commit(): void
   destroy(): void
 }
@@ -168,6 +167,23 @@ interface AiTaskControlsInitialValue {
   scheduledTime?: string
   recipePath?: string
   lockTaskType?: boolean
+  /** The type selected when the modal opens; defaults to AI when there is an initial value. */
+  initialType?: TaskType
+  /**
+   * Whose AI instructions this task's runs carry (LEV-419): the project's
+   * name, or null when none are sent. Undefined (a new task) shows nothing.
+   */
+  projectInstructions?: { projectName: string } | null
+  /**
+   * LEV-425: the goal names handed to the AI, top-down; null when the task
+   * has no goal. Undefined (goals off, or a new task) shows nothing.
+   */
+  goalPath?: string[] | null
+}
+
+/** Opening the edit modal to change a task's type (#182): what it is now. */
+interface TypeChangeOptions {
+  currentType: TaskType
 }
 
 export default class TaskCreationController {
@@ -208,30 +224,156 @@ export default class TaskCreationController {
     }
   }
 
-  private showTaskModal(editTarget?: AiTaskEditValue): void {
+  /**
+   * ⚙️ → "Change task type" (#182): the edit modal with the human/AI selector
+   * shown, opened on the task's current type. A running task cannot change,
+   * since its timer and its AI run move together.
+   */
+  async showChangeTaskTypeModal(inst: TaskInstance): Promise<void> {
+    const file = inst.task.file
+    if (inst.state === "running") {
+      new Notice(
+        this.host.tv(
+          "changeType.runningNotice",
+          "Stop the task before changing its type.",
+        ),
+      )
+      return
+    }
+    if (!file) {
+      new Notice(this.host.tv("changeType.failed", "Could not change the task type."))
+      return
+    }
+    try {
+      const frontmatter = inst.task.frontmatter ?? {}
+      const target = await this.host.aiTaskEditService.loadForTypeChange(
+        file,
+        frontmatter,
+        inst.task.displayTitle ?? inst.task.name,
+      )
+      this.showTaskModal(target, {
+        currentType: frontmatter["ai_task"] === true ? "ai" : "human",
+      })
+    } catch (error) {
+      console.error("[TaskCreationController] Failed to load the task for a type change", error)
+      new Notice(this.host.tv("changeType.failed", "Could not change the task type."))
+    }
+  }
+
+  /** "Human task / AI task (Pro)" for a person without a license (LEV-432). */
+  private createLockedTaskTypeSelector(doc: Document): HTMLElement {
+    const group = doc.win.createDiv()
+    group.className = "task-type-group task-type-group--locked"
+    const label = doc.win.createDiv()
+    label.className = "task-type-label"
+    label.textContent = this.host.tv("addTask.typeLabel", "Task type")
+    group.appendChild(label)
+    const options = doc.win.createDiv()
+    options.className = "task-type-options"
+    group.appendChild(options)
+    const human = doc.win.createEl("button")
+    human.type = "button"
+    // Human is the type this dialog makes; it shows as chosen like the
+    // licensed selector's default.
+    human.className = "task-type-option is-selected"
+    human.dataset.taskType = "human"
+    human.textContent = this.host.tv("addTask.typeHuman", "Human task")
+    human.setAttribute("aria-pressed", "true")
+    options.appendChild(human)
+    const ai = doc.win.createEl("button")
+    ai.type = "button"
+    ai.className = "task-type-option task-type-option--pro"
+    ai.dataset.taskType = "ai"
+    ai.textContent = this.host.tv("addTask.typeAiPro", "AI task")
+    ai.setAttribute("aria-pressed", "false")
+    ai.setAttribute("aria-expanded", "false")
+    options.appendChild(ai)
+    let prompt: HTMLElement | null = null
+    ai.addEventListener("click", (event) => {
+      event.preventDefault()
+      if (prompt) {
+        prompt.remove()
+        prompt = null
+        ai.setAttribute("aria-expanded", "false")
+        return
+      }
+      prompt = renderProUpgradePrompt(group, {
+        app: this.host.plugin.app,
+        pluginId: this.host.plugin.manifest.id,
+        message: this.host.tv(
+          "addTask.aiProMessage",
+          "AI tasks, which an AI agent runs for you, need TaskChute Plus Pro.",
+        ),
+      })
+      ai.setAttribute("aria-expanded", "true")
+    })
+    return group
+  }
+
+  /** The goal path the task's runs carry (LEV-425); undefined while goals are off. */
+  private describeGoalPath(file: TFile): string[] | null | undefined {
+    try {
+      const folder = goalFolderForUi(this.host.plugin.settings)
+      if (!folder) return undefined
+      const app = this.host.plugin.app
+      return describeTaskGoalPath(app, file.path, app.metadataCache.getFileCache(file)?.frontmatter, folder)
+    } catch (error) {
+      console.warn("[TaskCreationController] Could not look up the goal path", error)
+      return undefined
+    }
+  }
+
+  /** Whose AI instructions the task's runs carry (LEV-419); undefined when unknown. */
+  private describeProjectInstructions(file: TFile): { projectName: string } | null | undefined {
+    try {
+      const app = this.host.plugin.app
+      return new ProjectInstructionsProvider(
+        app,
+        () => this.host.plugin.settings.projectTitlePrefix ?? "",
+      ).describe(
+        file.path,
+        app.metadataCache.getFileCache(file)?.frontmatter,
+      )
+    } catch (error) {
+      console.warn("[TaskCreationController] Could not look up the project instructions", error)
+      return undefined
+    }
+  }
+
+  private showTaskModal(editTarget?: AiTaskEditValue, typeChange?: TypeChangeOptions): void {
     const context = this.host.getDocumentContext?.()
-    const doc = context?.doc ?? document
+    const doc = context?.doc ?? activeDocument
     const win = context?.win ?? window
 
     const modal = createNameModal({
-      title: editTarget
+      title: typeChange && editTarget
+        ? this.host.tv("changeType.title", 'Change the type of "{title}"', { title: editTarget.taskName })
+        : editTarget
         ? this.host.tv("aiTask.editTitle", "Edit AI task settings")
         : this.host.tv("addTask.title", "Add new task"),
       label: this.host.tv("addTask.nameLabel", "Task name:"),
       placeholder: this.host.tv("addTask.namePlaceholder", "Enter task name"),
       submitText: this.host.tv("buttons.save", "Save"),
       cancelText: t("common.cancel", "Cancel"),
-      closeLabel: this.host.tv("common.close", "Close"),
+      closeLabel: t("common.close", "Close"),
       app: this.host.app,
     })
 
     const { input: nameInput, inputGroup: nameGroup, warning: warningMessage, submitButton: saveButton, form, close, onClose } = modal
+    // Escape (and a click outside) closes an open goal / project / recipe search, not the dialog.
+    modal.addCloseGuard(() => {
+      const links = modal.content.querySelector<HTMLElement>(".ai-task-links")
+      return links ? closeOpenLinkPanel(links) : false
+    })
     const buttonGroup = form.querySelector(".modal-button-container")
     if (editTarget) {
       nameInput.value = editTarget.taskName
       nameInput.readOnly = true
       nameInput.classList.add("task-name-input--readonly")
     }
+    // Changing the type does not touch the name: the title already says
+    // which task it is, so the (read-only) name field stays out of the way.
+    if (typeChange) nameGroup.classList.add("task-name-group", "hidden")
 
     const modeGroup = doc.win.createDiv()
     modeGroup.className = "task-mode-group hidden"
@@ -314,13 +456,25 @@ export default class TaskCreationController {
           prompt: editTarget.prompt,
           scheduledTime: editTarget.scheduledTime,
           recipePath: editTarget.recipePath,
-          lockTaskType: true,
+          lockTaskType: !typeChange,
+          initialType: typeChange?.currentType ?? "ai",
+          projectInstructions: this.describeProjectInstructions(editTarget.file),
+          goalPath: this.describeGoalPath(editTarget.file),
         }
         : undefined,
+      // LEV-396: a new task from the "AI" list starts as an AI task; "human"
+      // and "mixed" keep starting as a human task.
+      editTarget ? undefined : this.host.getAiTaskBoardView?.() === "ai" ? "ai" : "human",
     )
+    let lockedTypeGroup: HTMLElement | null = null
     if (aiControls) {
       form.insertBefore(aiControls.typeGroup, nameGroup.nextSibling)
       form.insertBefore(aiControls.section, aiControls.typeGroup.nextSibling)
+    } else if (!editTarget && shouldOfferProUpgrade(this.host.plugin)) {
+      // LEV-432: no license (on desktop). The AI choice is shown; picking it
+      // explains Pro instead of switching. Nothing of the AI runtime starts.
+      lockedTypeGroup = this.createLockedTaskTypeSelector(doc)
+      form.insertBefore(lockedTypeGroup, nameGroup.nextSibling)
     }
 
     let selectedSuggestion: TaskNameSuggestion | null = null
@@ -364,6 +518,19 @@ export default class TaskCreationController {
           "hidden",
           aiControls.isAiMode() && !reuseActive,
         )
+      }
+      reuseOption.radio.addEventListener("change", () =>
+        syncAiRelatedVisibility(),
+      )
+      copyOption.radio.addEventListener("change", () =>
+        syncAiRelatedVisibility(),
+      )
+      syncAiRelatedVisibility()
+    } else if (lockedTypeGroup) {
+      // Reusing an existing note keeps its type, so there is no type to pick.
+      const locked = lockedTypeGroup
+      syncAiRelatedVisibility = () => {
+        locked.classList.toggle("hidden", resolveCreationMode() === "reuse")
       }
       reuseOption.radio.addEventListener("change", () =>
         syncAiRelatedVisibility(),
@@ -473,6 +640,23 @@ export default class TaskCreationController {
             return
           }
           saveButton.disabled = true
+          if (typeChange && !aiControls.isAiMode()) {
+            try {
+              if (typeChange.currentType === "ai") {
+                await this.host.aiTaskEditService.convertToHuman(editTarget.file)
+                await this.host.reloadTasksAndRestore({ runBoundaryCheck: true })
+                new Notice(
+                  this.host.tv("changeType.toHuman", "Changed to a human task"),
+                )
+              }
+              close()
+            } catch (error) {
+              console.error("[TaskCreationController] Failed to change the task type", error)
+              saveButton.disabled = false
+              new Notice(this.host.tv("changeType.failed", "Could not change the task type."))
+            }
+            return
+          }
           try {
             await this.host.aiTaskEditService.save(
               editTarget.file,
@@ -480,9 +664,14 @@ export default class TaskCreationController {
               aiControls.getAiTaskOptions(),
             )
             aiControls.commit()
+            if (typeChange?.currentType === "human") {
+              this.skipAmbientRunToday(editTarget.file)
+            }
             await this.host.reloadTasksAndRestore({ runBoundaryCheck: true })
             new Notice(
-              this.host.tv("aiTask.editSaved", "AI task settings saved"),
+              typeChange?.currentType === "human"
+                ? this.host.tv("changeType.toAi", "Changed to an AI task")
+                : this.host.tv("aiTask.editSaved", "AI task settings saved"),
             )
             close()
           } catch (error) {
@@ -530,6 +719,9 @@ export default class TaskCreationController {
             30,
             advancedOptions,
             aiMode ? aiControls?.getAiTaskOptions() : undefined,
+            aiMode
+              ? { goalPath: aiControls?.getGoalPath() ?? null, projectPath: aiControls?.getProjectPath() ?? null }
+              : undefined,
           )
         }
         if (created) {
@@ -703,6 +895,25 @@ export default class TaskCreationController {
   }
 
   /**
+   * A task switched to AI today does not start on its own today, even when
+   * its start time has passed: saving should not set an AI run going behind
+   * the user's back. It starts by itself from its next due day; today it can
+   * still be started with ▶️. Marks today as already run for the scheduler.
+   */
+  private skipAmbientRunToday(file: TFile): void {
+    const frontmatter = this.host.app.metadataCache.getFileCache(file)?.frontmatter
+    const identity = resolveAiTaskAmbientIdentity({
+      taskId: frontmatter ? extractTaskIdFromFrontmatter(frontmatter) : undefined,
+      path: file.path,
+    })
+    if (!identity) return
+    getSharedAiTaskAmbientScheduleStateStore(this.host.plugin.app).markExecuted(
+      identity,
+      formatAiTaskAmbientDateKey(new Date()),
+    )
+  }
+
+  /**
    * Build the human/AI task-type selector and the AI-mode section of the
    * add-task modal (U3, ports the reference QuestCreateModal). Returns null
    * unless the AI Task feature is enabled on desktop — the human modal is
@@ -720,38 +931,37 @@ export default class TaskCreationController {
     doc: Document,
     onTaskTypeChange: () => void,
     initialValue?: AiTaskControlsInitialValue,
+    newTaskType: TaskType = "human",
   ): AiTaskControls | null {
     if (!isAiTaskFeatureAvailable(this.host.plugin)) return null
 
-    let taskType: TaskType = initialValue ? "ai" : "human"
+    let taskType: TaskType = initialValue?.initialType ?? (initialValue ? "ai" : newTaskType)
     let selectedHost: AiTaskHost = initialValue?.host ?? "claude"
     let reuseActive = false
     const storageApp = this.host.plugin.app as unknown as {
       loadLocalStorage?: (key: string) => unknown
       saveLocalStorage?: (key: string, value: unknown) => void
     }
-    const customModelStore = new AiCustomModelStore({
-      loadLocalStorage: (key) => storageApp.loadLocalStorage?.(key),
-      saveLocalStorage: (key, value) =>
-        storageApp.saveLocalStorage?.(key, value),
-    })
-    const decodedInitialArgs = initialValue
+    // Without a running AI feature (tests), the built-in lists only.
+    const modelCatalog =
+      this.host.plugin.aiTaskManager?.getModelCatalog() ?? new AiModelCatalog(storageApp)
+    // A human task turning into an AI task has no AI settings yet: it starts
+    // like a new one. Only a task that already was AI is read back.
+    const decodedInitialArgs = initialValue && initialValue.initialType !== "human"
       ? decodeAiTaskArgs(
         initialValue.host,
         initialValue.args,
-        (modelId) =>
-          AI_MODEL_PRESETS[initialValue.host].some(
-            (model) => model.id === modelId,
-          ) || customModelStore.hasModelId(initialValue.host, modelId),
+        // Any model the note names stays selected, listed or not.
+        isSafeAiModelId,
       )
       : null
     let passthroughArgs = [...(decodedInitialArgs?.passthroughArgs ?? [])]
-    const initialModelIsCustom = Boolean(
-      decodedInitialArgs?.modelId &&
-        customModelStore
-          .getCustomModels(selectedHost)
-          .some((model) => model.id === decodedInitialArgs.modelId),
-    )
+    // The execution-mode tokens as the note has them, kept until the mode is
+    // changed, so saving an untouched task writes back exactly what it had.
+    let keptExecMode: { id: string; tokens: readonly string[] } | null =
+      decodedInitialArgs
+        ? { id: decodedInitialArgs.execModeId, tokens: decodedInitialArgs.execModeTokens }
+        : null
 
     // --- Task-type selector -------------------------------------------------
     const typeGroup = doc.win.createDiv()
@@ -794,6 +1004,34 @@ export default class TaskCreationController {
       return field
     }
 
+    // A field folded by default: what the AI is handed besides the prompt
+    // (the project's instructions, the goal path). The summary names it and
+    // says in a word what is sent; opening it shows the details.
+    const buildFoldedField = (
+      className: string,
+      labelText: string,
+      summaryNote: string,
+    ): HTMLElement => {
+      const details = doc.win.createEl("details")
+      details.className = `ai-task-field ai-task-folded ${className}`
+      const summary = doc.win.createEl("summary")
+      summary.className = "ai-task-folded__summary"
+      const label = doc.win.createSpan()
+      label.className = "form-label ai-task-folded__label"
+      label.textContent = labelText
+      const note = doc.win.createSpan()
+      note.className = "ai-task-folded__note"
+      note.textContent = summaryNote
+      summary.appendChild(label)
+      summary.appendChild(note)
+      details.appendChild(summary)
+      const body = doc.win.createDiv()
+      body.className = "ai-task-folded__body"
+      details.appendChild(body)
+      section.appendChild(details)
+      return body
+    }
+
     // Main-agent card grid (Claude Code / Codex). The label leads with the
     // reference's 👑 emoji; the text after an emoji stays lowercase per the
     // obsidianmd sentence-case rule (the emoji counts as the sentence start).
@@ -804,21 +1042,21 @@ export default class TaskCreationController {
     agentGrid.className = "ai-task-agent-grid"
     agentField.appendChild(agentGrid)
     const agentCards = new Map<AiTaskHost, HTMLButtonElement>()
-    for (const cardDef of AI_AGENT_CARDS) {
+    for (const agent of listAiAgents()) {
       const card = doc.win.createEl("button")
       card.type = "button"
       card.className = "ai-task-agent-card"
-      card.dataset.aiHost = cardDef.host
+      card.dataset.aiHost = agent.id
       const icon = doc.win.createSpan()
       icon.className = "ai-task-agent-icon"
-      icon.textContent = cardDef.icon
+      icon.textContent = agent.icon
       const name = doc.win.createSpan()
       name.className = "ai-task-agent-name"
-      name.textContent = this.host.tv(cardDef.labelKey, cardDef.labelFallback)
+      name.textContent = this.host.tv(agent.label.key, agent.label.fallback)
       card.appendChild(icon)
       card.appendChild(name)
       agentGrid.appendChild(card)
-      agentCards.set(cardDef.host, card)
+      agentCards.set(agent.id, card)
     }
 
     // Prompt textarea + live command preview.
@@ -848,114 +1086,158 @@ export default class TaskCreationController {
 
     // Recipe v2 is intentionally outside Advanced settings: it is part of
     // the task request sent to the agent, not a CLI tuning option.
-    let recipeSelect: HTMLSelectElement | null = null
-    let recipeDetails: HTMLDetailsElement | null = null
+    if (initialValue?.projectInstructions !== undefined) {
+      // LEV-419: whether this task's runs also carry its project's instructions.
+      // Folded: the summary says whose instructions go out (or none).
+      const projectInstructions = initialValue.projectInstructions
+      const instructionsField = buildFoldedField(
+        "ai-task-project-instructions",
+        this.host.tv("aiTask.projectInstructionsLabel", "Project AI instructions"),
+        projectInstructions?.projectName ?? this.host.tv("aiTask.foldedNone", "None"),
+      )
+      const status = doc.win.createDiv()
+      status.className = "ai-task-project-instructions-status"
+      status.textContent = projectInstructions
+        ? this.host.tv(
+            "aiTask.projectInstructionsSent",
+            'The AI instructions of the project "{project}" are sent first, at the start of every run.',
+            { project: projectInstructions.projectName },
+          )
+        : this.host.tv(
+            "aiTask.projectInstructionsNone",
+            "None. This task's project has no AI instructions.",
+          )
+      instructionsField.appendChild(status)
+    }
+
+    if (initialValue?.goalPath !== undefined) {
+      // LEV-425: the goals whose purpose and success line open every run.
+      // Folded: the summary names the task's own goal (or none).
+      const goalPath = initialValue.goalPath
+      const goalField = buildFoldedField(
+        "ai-task-goal-path",
+        this.host.tv("aiTask.goalPathLabel", "Goal path"),
+        goalPath ? goalPath.join(" › ") : this.host.tv("aiTask.foldedNone", "None"),
+      )
+      if (goalPath && goalPath.length > 0) {
+        // The goals as a tree, from the top goal down to the task's own.
+        const chain = [...goalPath].reverse().reduce<TreeViewNode<string>[]>(
+          (children, name, index) => [{ id: `${goalPath.length - 1 - index}`, data: name, children }],
+          [],
+        )
+        renderTreeView(goalField, {
+          nodes: chain,
+          className: "ai-task-goal-path-tree",
+          itemClass: (node) => (node.id === `${goalPath.length - 1}` ? "is-own-goal" : ""),
+          renderRow: (row, node) => {
+            row.createSpan({ cls: "ai-task-goal-path-tree__name", text: `🎯 ${node.data}` })
+          },
+        })
+      }
+      const status = doc.win.createDiv()
+      status.className = "ai-task-goal-path-status"
+      status.textContent = goalPath
+        ? this.host.tv(
+            "aiTask.goalPathSent",
+            "Each goal's purpose and success line are sent first, at the start of every run.",
+          )
+        : this.host.tv("aiTask.goalPathNone", "None. This task has no goal.")
+      goalField.appendChild(status)
+    }
+
+    // The goal, its project and the recipe are
+    // picked the same way — a row each; pressing one opens a search window
+    // that shows what a candidate holds. The project row appears once a goal
+    // is picked and offers that goal's projects. Goal and project exist only
+    // for a new task (an existing one changes them from its row's 🎯 and ⚙).
     let recipeLoadDisposed = false
     const initialRecipePath = normalizeRecipeReference(initialValue?.recipePath)
-    const recipesByPath = new Map<string, Recipe>()
-    if (
-      this.host.plugin.settings.recipeFeatureEnabled === true &&
-      this.host.recipeService
-    ) {
-      const recipeField = buildField(
-        this.host.tv("addTask.aiRecipeLabel", "Recipe (optional)"),
-      )
-      recipeSelect = doc.win.createEl("select")
-      recipeSelect.className = "form-input ai-task-recipe-select"
-      const noneOption = doc.win.createEl("option")
-      noneOption.value = ""
-      noneOption.textContent = this.host.tv(
-        "addTask.aiRecipeNone",
-        "No recipe",
-      )
-      recipeSelect.appendChild(noneOption)
-      let pendingInitialOption: HTMLOptionElement | null = null
-      if (initialRecipePath) {
-        pendingInitialOption = doc.win.createEl("option")
-        pendingInitialOption.value = initialRecipePath
-        pendingInitialOption.textContent = initialRecipePath
-        recipeSelect.appendChild(pendingInitialOption)
-        recipeSelect.value = initialRecipePath
-      }
-      recipeField.appendChild(recipeSelect)
-
-      const disclosure = doc.win.createDiv()
-      disclosure.className = "ai-task-field-description"
-      disclosure.textContent = this.host.tv(
-        "addTask.aiRecipeDisclosure",
-        "The selected recipe's definition of done, steps, quality checks, and constraints are sent to the selected CLI at run time; don't include secrets.",
-      )
-      recipeField.appendChild(disclosure)
-
-      recipeDetails = doc.win.createEl("details")
-      recipeDetails.className = "ai-task-recipe-preview"
-      const detailsSummary = doc.win.createEl("summary")
-      detailsSummary.textContent = this.host.tv(
-        "addTask.aiRecipePreview",
-        "Review recipe content",
-      )
-      recipeDetails.appendChild(detailsSummary)
-      const detailsBody = doc.win.createEl("pre")
-      recipeDetails.appendChild(detailsBody)
-      recipeDetails.classList.add("hidden")
-      recipeField.appendChild(recipeDetails)
-
-      const updateRecipePreview = () => {
-        if (!recipeSelect || !recipeDetails) return
-        const recipe = recipesByPath.get(recipeSelect.value)
-        recipeDetails.classList.toggle("hidden", !recipe)
-        detailsBody.textContent = recipe
-          ? [
-              recipe.goal
-                ? `${this.host.tv("recipes.manager.goalLabel", "Definition of done")}\n${recipe.goal}`
-                : "",
-              recipe.steps.length > 0
-                ? `${this.host.tv("recipes.manager.stepsLabel", "Steps")}\n${recipe.steps.map((item) => `- ${item.text}`).join("\n")}`
-                : "",
-              recipe.qualityChecks.length > 0
-                ? `${this.host.tv("recipes.manager.qualityChecksLabel", "Quality checks")}\n${recipe.qualityChecks.map((item) => `- ${item.text}`).join("\n")}`
-                : "",
-              recipe.constraints.length > 0
-                ? `${this.host.tv("recipes.manager.constraintsLabel", "Constraints and rules")}\n${recipe.constraints.map((item) => `- ${item.text}`).join("\n")}`
-                : "",
-            ].filter(Boolean).join("\n\n")
-          : ""
-      }
-      recipeSelect.addEventListener("change", updateRecipePreview)
-
-      void this.host.recipeService.loadRecipes().then((recipes) => {
-        if (recipeLoadDisposed || !recipeSelect) return
-        pendingInitialOption?.remove()
-        pendingInitialOption = null
-        for (const recipe of recipes) {
-          recipesByPath.set(recipe.path, recipe)
-          const option = doc.win.createEl("option")
-          option.value = recipe.path
-          const summaryParts = [
-            recipe.goal.trim().length > 0
-              ? this.host.tv("addTask.aiRecipeHasGoal", "Has definition of done")
-              : null,
-            `${this.host.tv("recipes.manager.stepsLabel", "Steps")} ${recipe.steps.length}`,
-            `${this.host.tv("recipes.manager.qualityChecksLabel", "Quality checks")} ${recipe.qualityChecks.length}`,
-            `${this.host.tv("recipes.manager.constraintsLabel", "Constraints and rules")} ${recipe.constraints.length}`,
-          ].filter((value): value is string => value !== null)
-          option.textContent = `${recipe.title} — ${summaryParts.join(" / ")}`
-          recipeSelect.appendChild(option)
-        }
-        if (
-          initialRecipePath &&
-          !recipesByPath.has(initialRecipePath)
-        ) {
-          const broken = doc.win.createEl("option")
-          broken.value = initialRecipePath
-          broken.textContent = `${initialRecipePath} (${this.host.tv("addTask.aiRecipeMissing", "Not found")})`
-          recipeSelect.appendChild(broken)
-        }
-        recipeSelect.value = initialRecipePath ?? ""
-        updateRecipePreview()
-      }).catch((error) => {
-        console.warn("[TaskCreationController] Failed to load recipes", error)
+    let selectedRecipePath: string | null = initialRecipePath ?? null
+    const recipeEnabled =
+      this.host.plugin.settings.recipeFeatureEnabled === true && Boolean(this.host.recipeService)
+    const goals = initialValue ? null : goalCandidates(this.host.app, this.host.plugin.settings)
+    let goalRow: LinkRow | null = null
+    let projectRow: LinkRow | null = null
+    if (goals || recipeEnabled) {
+      const links = doc.win.createDiv()
+      links.className = "ai-task-field ai-task-links"
+      section.appendChild(links)
+      const rowText = (kind: string) => ({
+        unsetText: this.host.tv("addTask.links.unset", "Not set"),
+        clearLabel: this.host.tv("addTask.links.clear", "Remove"),
+        noMatchText: this.host.tv("addTask.links.noMatch", "Nothing by that name"),
+        app: this.host.app,
+        kind,
       })
+      if (goals) {
+        goalRow = createLinkRow(links, {
+          ...rowText("goal"),
+          icon: "🎯",
+          label: this.host.tv("addTask.links.goal", "Goal"),
+          searchPlaceholder: this.host.tv("addTask.links.searchGoal", "Find a goal by name"),
+          emptyText: this.host.tv("addTask.links.noGoals", "No goals yet"),
+          candidates: () => goals,
+          onChange: () => {
+            projectRow?.set(null)
+            projectRow?.setVisible(goalRow?.value !== null)
+          },
+        })
+        projectRow = createLinkRow(links, {
+          ...rowText("project"),
+          icon: "📁",
+          label: this.host.tv("addTask.links.project", "Project"),
+          searchPlaceholder: this.host.tv("addTask.links.searchProject", "Find a project of this goal"),
+          emptyText: this.host.tv("addTask.links.noProjects", "No project is linked to this goal"),
+          candidates: () => {
+            const goal = goals.find((candidate) => candidate.id === goalRow?.value?.id)
+            return goal
+              ? projectCandidates(
+                  this.host.app,
+                  this.host.plugin.settings,
+                  this.host.plugin.pathManager.getProjectFolderPath(),
+                  goal.file,
+                )
+              : []
+          },
+          onChange: () => undefined,
+        })
+        projectRow.setVisible(false)
+      }
+      if (recipeEnabled && this.host.recipeService) {
+        const recipeService = this.host.recipeService
+        let recipes: RecipeCandidate[] | null = null
+        const loadRecipes = async (): Promise<RecipeCandidate[]> => {
+          recipes ??= recipeCandidates(await recipeService.loadRecipes())
+          return recipes
+        }
+        const recipeRow = createLinkRow(links, {
+          ...rowText("recipe"),
+          icon: "📋",
+          label: this.host.tv("addTask.links.recipe", "Recipe"),
+          searchPlaceholder: this.host.tv("addTask.links.searchRecipe", "Find a recipe by name"),
+          emptyText: this.host.tv("addTask.links.noRecipes", "No recipes yet"),
+          candidates: loadRecipes,
+          onChange: (picked) => {
+            selectedRecipePath = picked?.id ?? null
+          },
+        })
+        if (initialRecipePath) {
+          // Shown by its path until the recipes are read, then by its title.
+          recipeRow.set({ id: initialRecipePath, name: initialRecipePath })
+          void loadRecipes().then((all) => {
+            if (recipeLoadDisposed || selectedRecipePath !== initialRecipePath) return
+            const found = all.find((candidate) => candidate.id === initialRecipePath)
+            recipeRow.set(
+              found ?? {
+                id: initialRecipePath,
+                name: `${initialRecipePath} (${this.host.tv("addTask.aiRecipeMissing", "Not found")})`,
+              },
+            )
+          }).catch((error) => {
+            console.warn("[TaskCreationController] Failed to load recipes", error)
+          })
+        }
+      }
     }
 
     // Start time (visible in AI mode regardless of the advanced flag).
@@ -999,6 +1281,18 @@ export default class TaskCreationController {
     const execModeSelect = doc.win.createEl("select")
     execModeSelect.className = "form-input ai-task-exec-mode"
     execModeField.appendChild(execModeSelect)
+    // Ticked or unticked by the user, not set from the note (LEV-390).
+    let trustTouched = false
+    const trustControl = new AiTrustFolderControl({
+      doc,
+      tv: (key, fallback, vars) => this.host.tv(key, fallback, vars),
+      storage: storageApp,
+      onChange: () => {
+        trustTouched = true
+        refreshPreview()
+      },
+    })
+    execModeField.appendChild(trustControl.root)
 
     const modelField = buildAdvancedField(
       this.withTrailingColon(this.host.tv("addTask.aiModelLabel", "AI model")),
@@ -1008,40 +1302,47 @@ export default class TaskCreationController {
       doc,
       host: selectedHost,
       modelId: decodedInitialArgs?.modelId || null,
-      isCustom: initialModelIsCustom,
-      store: customModelStore,
+      catalog: modelCatalog,
       labels: {
         openMenu: this.host.tv("addTask.aiModelOpen", "Choose AI model"),
         defaultModel: this.host.tv(
           "addTask.aiModelPlaceholder",
           "Default model",
         ),
-        defaultDescription: this.host.tv(
-          "addTask.aiModelDefaultDescription",
-          "Use the model configured by the CLI",
+        defaultDecidedBy: (host) =>
+          host === "claude"
+            ? this.host.tv("addTask.aiModelDefaultByClaude", "Claude Code picks one for your plan")
+            : host === "codex"
+              ? this.host.tv("addTask.aiModelDefaultByCodex", "Codex decides")
+              : this.host.tv("addTask.aiModelDefaultByCursor", "Cursor decides"),
+        refresh: this.host.tv("addTask.aiModelRefresh", "Get the latest models"),
+        refreshing: this.host.tv("addTask.aiModelRefreshing", "Getting…"),
+        fetchedAt: (time) =>
+          this.host.tv("addTask.aiModelFetchedAt", "Got at {time}", { time }),
+        neverFetched: this.host.tv(
+          "addTask.aiModelNeverFetched",
+          "Not fetched yet",
         ),
-        builtInModels: this.host.tv(
-          "addTask.aiModelBuiltIn",
-          "Available models",
+        fetching: this.host.tv(
+          "addTask.aiModelFetching",
+          "Getting the latest list… you can still choose",
         ),
-        customModels: this.host.tv(
-          "addTask.aiModelCustomModels",
-          "Custom models",
-        ),
-        addCustomModel: this.host.tv(
-          "addTask.aiModelAddCustom",
-          "Add custom model",
-        ),
-        editCustomModel: this.host.tv(
-          "addTask.aiModelEditCustom",
-          "Edit custom model",
-        ),
-        deleteCustomModel: this.host.tv(
-          "addTask.aiModelDeleteCustom",
-          "Delete custom model",
+        fetchFailed: (hasPrevious) =>
+          hasPrevious
+            ? this.host.tv(
+              "addTask.aiModelFetchFailed",
+              "Could not get the list. Showing the previous one.",
+            )
+            : this.host.tv(
+              "addTask.aiModelFetchFailedBuiltIn",
+              "Could not get the list. Showing the built-in one.",
+            ),
+        newBadge: this.host.tv("addTask.aiModelNew", "New"),
+        alwaysNewest: this.host.tv(
+          "addTask.aiModelAlwaysNewest",
+          "Each always runs its newest version. No list to get.",
         ),
       },
-      customModelModalLabels: this.buildCustomModelModalLabels(),
       onChange: () => {
         passthroughArgs = this.removeModelArgs(passthroughArgs)
         rebuildReasoningModeOptions()
@@ -1094,14 +1395,20 @@ export default class TaskCreationController {
         this.resolveVaultWorkingDirectory(),
     )
     const electronDirectoryPicker = new ElectronDirectoryPicker()
+    // Folders other AI task notes name, listed beside this device's own.
+    const candidateDirectories = this.host.getAiTaskWorkingDirectoryCandidates?.() ?? []
+    // Typed, browsed, picked from the list, or reset by the user (LEV-390).
+    let folderTouched = false
     const workingDirectorySelect = new WorkingDirectorySelectController(
       cwdField,
       {
         value: initialValue?.cwd,
         defaultDirectory: defaultWorkingDirectory,
-        candidateDirectories:
-          this.host.getAiTaskWorkingDirectoryCandidates?.() ?? [],
+        candidateDirectories,
         history: workingDirectoryHistory,
+        onChange: () => {
+          folderTouched = true
+        },
         picker: {
           selectDirectory: (defaultPath) =>
             this.host.selectAiTaskDirectory
@@ -1132,15 +1439,35 @@ export default class TaskCreationController {
 
     // --- Behavior -----------------------------------------------------------
     const currentVariantTokens = (): readonly string[] => {
+      if (keptExecMode && keptExecMode.id === execModeSelect.value) return keptExecMode.tokens
       const variants = AI_EXEC_MODE_VARIANTS[selectedHost]
       const selected = variants.find((variant) => variant.id === execModeSelect.value)
       return selected?.tokens ?? []
     }
 
+    // Offered in auto mode; a note that already had it keeps it while its mode is untouched.
+    const trustsFolder = (): boolean =>
+      (getAiAgent(selectedHost).trustFolderArgs ?? []).length > 0 &&
+      trustControl.isChecked() &&
+      (execModeSelect.value === "auto" || keptExecMode !== null)
+
+    /** The working folder written to the note; none for the default. */
+    const savedCwd = (): string | undefined => {
+      const cwd = normalizeDirectoryPath(workingDirectorySelect.getValue())
+      if (cwd.length === 0) return undefined
+      return normalizeDirectoryPathForComparison(cwd) ===
+        normalizeDirectoryPathForComparison(defaultWorkingDirectory)
+        ? undefined
+        : cwd
+    }
+
     const buildArgs = (): string[] => {
       const args = [...currentVariantTokens()]
+      if (trustsFolder()) {
+        args.push(...(getAiAgent(selectedHost).trustFolderArgs ?? []))
+      }
       const model = modelSelect.getValue().modelId ?? ""
-      if (model.length > 0 && AI_MODEL_ID_SAFE_PATTERN.test(model)) {
+      if (model.length > 0 && isSafeAiModelId(model)) {
         args.push(`--model=${model}`)
       }
       args.push(
@@ -1155,9 +1482,11 @@ export default class TaskCreationController {
     }
 
     const refreshPreview = () => {
+      trustControl.update(selectedHost, execModeSelect.value)
       const baseArgs = buildArgs()
       const sanitizedPrompt = promptInput.value.replace(/\r?\n+/g, " ").trim()
-      let text = [selectedHost as string, ...baseArgs].join(" ")
+      const command = getAiAgent(selectedHost).command
+      let text = [command, ...baseArgs].join(" ")
       if (sanitizedPrompt.length > 0) {
         const head =
           sanitizedPrompt.length > AI_PREVIEW_PROMPT_HEAD_LIMIT
@@ -1165,7 +1494,7 @@ export default class TaskCreationController {
             : sanitizedPrompt
         const previewArgs = buildTerminalArgs(baseArgs, head)
         text = [
-          selectedHost as string,
+          command,
           ...previewArgs.slice(0, -1),
           quotePreviewPrompt(previewArgs[previewArgs.length - 1]),
         ].join(" ")
@@ -1183,13 +1512,13 @@ export default class TaskCreationController {
         option.textContent = this.host.tv(variant.labelKey, variant.labelFallback)
         execModeSelect.appendChild(option)
       }
-      execModeSelect.value = "default"
+      execModeSelect.value = DEFAULT_AI_EXEC_MODE
     }
 
     const reasoningBudgetLabel = (budget: AiReasoningBudget): string => {
       const definitions: Record<
         AiReasoningBudget,
-        { key: string; fallback: string }
+        { key: ScopedKey<"taskChuteView">; fallback: string }
       > = {
         low: { key: "addTask.aiReasoningLow", fallback: "Low" },
         medium: { key: "addTask.aiReasoningMedium", fallback: "Medium" },
@@ -1201,6 +1530,11 @@ export default class TaskCreationController {
       return this.host.tv(definition.key, definition.fallback)
     }
 
+    const ultraLabel = (): string => {
+      const label = getAiAgent(selectedHost).reasoning?.ultraLabel
+      return label ? this.host.tv(label.key, label.fallback) : ""
+    }
+
     const reasoningModeLabels = (): Record<AiReasoningMode, string> => ({
       automatic: this.host.tv(
         "addTask.aiReasoningModeAutomatic",
@@ -1210,14 +1544,7 @@ export default class TaskCreationController {
         "addTask.aiReasoningModeSpecified",
         "Specify budget",
       ),
-      ultra: this.host.tv(
-        selectedHost === "claude"
-          ? "addTask.aiReasoningModeClaudeUltra"
-          : "addTask.aiReasoningModeCodexUltra",
-        selectedHost === "claude"
-          ? "Ultracode (parallel workflow)"
-          : "Ultra (parallel delegation)",
-      ),
+      ultra: ultraLabel(),
     })
 
     const appendReasoningModeOption = (mode: AiReasoningMode) => {
@@ -1234,7 +1561,12 @@ export default class TaskCreationController {
       const modes = getAvailableReasoningModes(
         selectedHost,
         selectedModel.modelId ?? "",
-        { isCustomModel: selectedModel.isCustom },
+        {
+          isUnlisted: selectedModel.isUnlisted,
+          ...(selectedModel.reasoningLevels
+            ? { levels: selectedModel.reasoningLevels }
+            : {}),
+        },
       )
       for (const mode of modes) {
         appendReasoningModeOption(mode)
@@ -1244,6 +1576,11 @@ export default class TaskCreationController {
           ? previousMode
           : "automatic"
     }
+
+    // A list fetched while the dialog is open can change what efforts the model takes.
+    const stopWatchingModels = modelCatalog.subscribe((host) => {
+      if (host === selectedHost) rebuildReasoningModeOptions()
+    })
 
     const rebuildReasoningBudgetOptions = () => {
       reasoningBudgetSelect.replaceChildren()
@@ -1277,6 +1614,8 @@ export default class TaskCreationController {
       rebuildExecModeOptions()
       if (hostChanged) {
         passthroughArgs = []
+        keptExecMode = null
+        trustControl.setChecked(false)
         modelSelect.setHost(nextHost)
       }
       rebuildReasoningModeOptions(false)
@@ -1322,12 +1661,16 @@ export default class TaskCreationController {
       refreshPreview()
     })
     reasoningBudgetSelect.addEventListener("change", refreshPreview)
-    execModeSelect.addEventListener("change", refreshPreview)
+    execModeSelect.addEventListener("change", () => {
+      keptExecMode = null
+      refreshPreview()
+    })
 
-    selectTaskType(initialValue ? "ai" : "human")
+    selectTaskType(initialValue?.initialType ?? (initialValue ? "ai" : newTaskType))
     selectHost(initialValue?.host ?? "claude")
     if (decodedInitialArgs) {
       execModeSelect.value = decodedInitialArgs.execModeId
+      trustControl.setChecked(decodedInitialArgs.trustFolder)
       const modeAvailable = Array.from(reasoningModeSelect.options).some(
         (option) => option.value === decodedInitialArgs.reasoningMode,
       )
@@ -1350,33 +1693,60 @@ export default class TaskCreationController {
       },
       getScheduledTime: () => normalizeReminderTime(scheduledInput.value) ?? undefined,
       getAiTaskOptions: () => {
-        const cwd = normalizeDirectoryPath(workingDirectorySelect.getValue())
-        const usesDefault =
-          cwd.length > 0 &&
-          normalizeDirectoryPathForComparison(cwd) ===
-            normalizeDirectoryPathForComparison(defaultWorkingDirectory)
         const prompt = promptInput.value
-        const selectedRecipePath = recipeSelect?.value ?? ""
-        const recipePath = !recipeSelect
+        const recipePath = !recipeEnabled
           ? undefined
           : !initialValue
-            ? selectedRecipePath || undefined
-            : selectedRecipePath === (initialRecipePath ?? "")
+            ? selectedRecipePath ?? undefined
+            : (selectedRecipePath ?? "") === (initialRecipePath ?? "")
               ? undefined
-              : selectedRecipePath || null
+              : selectedRecipePath
         return {
           host: selectedHost,
           args: buildArgs(),
-          cwd: cwd.length > 0 && !usesDefault ? cwd : undefined,
+          cwd: savedCwd(),
           prompt: prompt.trim().length > 0 ? prompt : "",
           ...(recipePath !== undefined ? { recipePath } : {}),
         }
       },
+      getGoalPath: () => goalRow?.value?.id ?? null,
+      getProjectPath: () => projectRow?.value?.id ?? null,
       commit: () => {
-        workingDirectorySelect.commitHistory()
+        // LEV-390: what the user chose here, on this device, needs no further
+        // approval: a folder they changed to, and trust they turned on. What
+        // the note already had is asked about on ▶ like any other note's.
+        const vault = this.resolveVaultWorkingDirectory() || undefined
+        const keyOf = (cwd: string | undefined): string | undefined => {
+          const normalized = cwd === undefined ? "" : normalizeDirectoryPath(cwd)
+          const folder = resolveTaskFolder(normalized.length > 0 ? normalized : undefined, vault)
+          return folder === undefined ? undefined : folderKey(folder)
+        }
+        const folder = resolveTaskFolder(savedCwd(), vault)
+        const changed =
+          folderTouched && folder !== undefined && folderKey(folder) !== keyOf(initialValue?.cwd)
+        // A folder that notes name (this one included) and this device never
+        // used or allowed came from the vault, not from a choice made here.
+        const own = new Set(workingDirectoryHistory.getStoredDirectories().map(keyOf))
+        const key = folder === undefined ? undefined : folderKey(folder)
+        const namedByNotesOnly =
+          key !== undefined &&
+          folder !== undefined &&
+          !own.has(key) &&
+          !isFolderApprovedOnThisDevice(storageApp, folder, false) &&
+          candidateDirectories.some((entry) => typeof entry === "string" && keyOf(entry) === key)
+        const folderChosen = changed && !namedByNotesOnly
+        // Trust is the user's only when they ticked it here, for a folder that
+        // is theirs: chosen here, or kept and used or allowed on this device.
+        const trust =
+          trustsFolder() && trustTouched && (changed ? folderChosen : !namedByNotesOnly)
+        if (folderChosen) workingDirectorySelect.commitHistory()
+        if (folder !== undefined && (folderChosen || trust)) {
+          approveFolderOnThisDevice(storageApp, folder, trust)
+        }
       },
       destroy: () => {
         recipeLoadDisposed = true
+        stopWatchingModels()
         modelSelect.destroy()
         workingDirectorySelect.destroy()
       },
@@ -1403,23 +1773,20 @@ export default class TaskCreationController {
     args: readonly string[],
     host: AiTaskHost,
   ): string[] {
+    const reasoning = getAiAgent(host).reasoning
+    if (reasoning === null) return [...args]
     const retained: string[] = []
     for (let index = 0; index < args.length; index += 1) {
-      const token = args[index]
-      if (host === "claude" && token.startsWith("--effort=")) continue
-      if (
-        host === "codex" &&
-        token === "--config" &&
-        index + 1 < args.length &&
-        /^model_reasoning_effort=/u.test(args[index + 1])
-      ) {
-        index += 1
+      const effort = reasoning.effortAt(args, index)
+      if (effort) {
+        index += effort.length - 1
         continue
       }
-      retained.push(token)
+      retained.push(args[index])
     }
     return retained
   }
+
 
   private resolveVaultWorkingDirectory(): string {
     const adapter = this.host.plugin.app.vault?.adapter as unknown as {
@@ -1430,74 +1797,6 @@ export default class TaskCreationController {
       return typeof value === "string" ? value : ""
     } catch {
       return ""
-    }
-  }
-
-  private buildCustomModelModalLabels() {
-    return {
-      addTitle: this.host.tv(
-        "addTask.aiCustomModelAddTitle",
-        "Add custom model",
-      ),
-      editTitle: this.host.tv(
-        "addTask.aiCustomModelEditTitle",
-        "Edit custom model",
-      ),
-      claudeAgent: "Claude Code",
-      codexAgent: "Codex",
-      modelId: this.host.tv("addTask.aiCustomModelId", "Model ID"),
-      modelIdPlaceholder: this.host.tv(
-        "addTask.aiCustomModelIdPlaceholder",
-        "provider/model-name",
-      ),
-      modelIdHelp: this.host.tv(
-        "addTask.aiCustomModelIdHelp",
-        "Passed to the CLI as --model=<id>",
-      ),
-      displayName: this.host.tv(
-        "addTask.aiCustomModelDisplayName",
-        "Display name",
-      ),
-      displayNamePlaceholder: this.host.tv(
-        "addTask.aiCustomModelDisplayNamePlaceholder",
-        "My custom model",
-      ),
-      description: this.host.tv(
-        "addTask.aiCustomModelDescription",
-        "Description",
-      ),
-      descriptionPlaceholder: this.host.tv(
-        "addTask.aiCustomModelDescriptionPlaceholder",
-        "Optional description",
-      ),
-      commandPreview: this.host.tv(
-        "addTask.aiCustomModelCommandPreview",
-        "Command preview",
-      ),
-      cancel: t("common.cancel", "Cancel"),
-      add: this.host.tv("addTask.aiCustomModelAdd", "Add"),
-      save: this.host.tv("buttons.save", "Save"),
-      close: this.host.tv("common.close", "Close"),
-      invalidId: this.host.tv(
-        "addTask.aiCustomModelInvalidId",
-        "Use 1-100 characters: letters, numbers, dot, underscore, colon, slash, or hyphen; start with a letter or number.",
-      ),
-      duplicateId: this.host.tv(
-        "addTask.aiCustomModelDuplicateId",
-        "This model ID already exists.",
-      ),
-      invalidLabel: this.host.tv(
-        "addTask.aiCustomModelInvalidLabel",
-        "Enter a display name.",
-      ),
-      invalidDescription: this.host.tv(
-        "addTask.aiCustomModelInvalidDescription",
-        "The description is invalid.",
-      ),
-      modelNotFound: this.host.tv(
-        "addTask.aiCustomModelNotFound",
-        "The custom model no longer exists.",
-      ),
     }
   }
 
@@ -1518,11 +1817,52 @@ export default class TaskCreationController {
     return addMinutesToTime(scheduledTime, -minutesBefore)
   }
 
+  /**
+   * Writes the chosen goal and project into the new task; a failure keeps the
+   * task and says so. A project whose goal is the chosen one carries it, so
+   * then only the project is written and the task inherits the goal — the
+   * two can't drift apart later. Returns the frontmatter keys it wrote.
+   */
+  private async linkGoalAndProject(
+    file: TFile,
+    links: { goalPath: string | null; projectPath: string | null } | undefined,
+  ): Promise<string[]> {
+    const written: string[] = []
+    if (!links?.goalPath && !links?.projectPath) return written
+    const app = this.host.app
+    const goal = links.goalPath ? app.vault.getAbstractFileByPath(links.goalPath) : null
+    const project = links.projectPath ? app.vault.getAbstractFileByPath(links.projectPath) : null
+    try {
+      let goalCarriedByProject = false
+      if (project instanceof TFile) {
+        const folder = goalFolderForUi(this.host.plugin.settings)
+        const projectGoal = folder
+          ? readLinkedGoal(app, project.path, app.metadataCache.getFileCache(project)?.frontmatter, folder)
+          : null
+        goalCarriedByProject = goal instanceof TFile && projectGoal?.path === goal.path
+        await app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
+          frontmatter.project = `[[${project.basename}]]`
+          delete frontmatter.project_path
+        })
+        written.push("project")
+      }
+      if (goal instanceof TFile && !goalCarriedByProject) {
+        await setNoteGoal(app, file, goal)
+        written.push("goal")
+      }
+    } catch (error) {
+      console.error("[TaskCreationController] Failed to link the goal or project", error)
+      new Notice(t("goals.notices.linkFailed", "Could not change the goal."))
+    }
+    return written
+  }
+
   private async createNewTask(
     taskName: string,
     estimatedMinutes: number,
     options?: TaskCreationAdvancedOptions,
     aiTask?: CreateTaskFileAiTaskOptions,
+    links?: { goalPath: string | null; projectPath: string | null },
   ): Promise<boolean> {
     try {
       const dateStr = this.host.getCurrentDateString()
@@ -1541,7 +1881,8 @@ export default class TaskCreationController {
           },
         )
         : await this.host.taskCreationService.createTaskFile(taskName, dateStr)
-      await this.waitForFrontmatter(file)
+      const linkedKeys = await this.linkGoalAndProject(file, links)
+      await this.waitForFrontmatter(file, linkedKeys)
       await this.host.reloadTasksAndRestore({ runBoundaryCheck: true })
       if (options?.openCalendarAfterCreate && file.path) {
         await this.host.openGoogleCalendarExportForCreatedTask?.({ path: file.path })
@@ -1702,14 +2043,20 @@ export default class TaskCreationController {
     return validation.isValid
   }
 
+  /**
+   * Waits until the task's frontmatter is indexed, including the given keys:
+   * the task may already have cached frontmatter from its creation before
+   * the goal or project link written afterwards is indexed.
+   */
   private async waitForFrontmatter(
     file: TFile,
+    keys: readonly string[] = [],
     timeoutMs = 4000,
   ): Promise<void> {
     const start = Date.now()
     const hasFrontmatter = () => {
-      const cache = this.host.app.metadataCache.getFileCache(file)
-      return Boolean(cache?.frontmatter)
+      const frontmatter = this.host.app.metadataCache.getFileCache(file)?.frontmatter
+      return Boolean(frontmatter) && keys.every((key) => frontmatter?.[key] != null)
     }
 
     if (hasFrontmatter()) {

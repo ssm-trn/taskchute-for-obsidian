@@ -1,8 +1,9 @@
 import { Platform } from 'obsidian'
-import type { TaskInstance } from '../../types'
+import type { TaskInstance } from '@/types'
+import type { ScopedTranslator } from '@/i18n'
 
 export interface TaskItemActionHost {
-  tv: (key: string, fallback: string, vars?: Record<string, string | number>) => string
+  tv: ScopedTranslator<'taskChuteView'>
   app: {
     workspace: {
       openLinkText: (path: string, sourcePath: string, newLeaf?: boolean) => Promise<void> | void
@@ -17,6 +18,9 @@ export interface TaskItemActionHost {
   showProjectModal?: (inst: TaskInstance) => Promise<void> | void
   showUnifiedProjectModal?: (inst: TaskInstance) => Promise<void> | void
   openProjectInSplit?: (projectPath: string) => Promise<void> | void
+  /** For a running task that takes comments: how many it has and whether its panel is open. */
+  getRunningComments?: (inst: TaskInstance) => { count: number; open: boolean } | null
+  toggleRunningComments?: (inst: TaskInstance) => void
 }
 
 export class TaskItemActionController {
@@ -130,6 +134,11 @@ export class TaskItemActionController {
   }
 
   renderCommentButton(taskItem: HTMLElement, inst: TaskInstance): void {
+    const running = this.host.getRunningComments?.(inst)
+    if (running) {
+      this.renderRunningCommentButton(taskItem, inst, running)
+      return
+    }
     const button = taskItem.createEl('button', {
       cls: 'comment-button',
       text: '💬',
@@ -139,6 +148,10 @@ export class TaskItemActionController {
     if (inst.state !== 'done') {
       button.classList.add('disabled')
       button.setAttribute('disabled', 'true')
+    } else {
+      // Start as the empty 💬 -- what most done rows turn out to be -- so the
+      // lookup below does not fade every row's 💬 out on each render (LEV-394).
+      button.classList.add('no-comment')
     }
 
     this.registerTapEvent(button, (event) => {
@@ -151,13 +164,39 @@ export class TaskItemActionController {
 
     void this.host.hasCommentData(inst).then((hasComment) => {
       if (hasComment) {
+        button.classList.remove('no-comment')
         button.classList.add('active')
       } else {
         button.classList.remove('active')
-        if (inst.state === 'done') {
-          button.classList.add('no-comment')
-        }
       }
+    })
+  }
+
+  /**
+   * A running task's 💬, which opens its comments. Until the first comment it
+   * is an empty 💬 like a done task's (`no-comment`): with a mouse it waits
+   * for the pointer, so a shown 💬 means the task has comments.
+   */
+  private renderRunningCommentButton(
+    taskItem: HTMLElement,
+    inst: TaskInstance,
+    state: { count: number; open: boolean },
+  ): void {
+    const button = taskItem.createEl('button', {
+      cls: 'comment-button comment-button--running',
+      attr: {
+        'data-task-state': inst.state,
+        'aria-expanded': String(state.open),
+        title: this.host.tv('comments.buttonTitle', 'Comments'),
+      },
+    })
+    button.createSpan({ text: '💬' })
+    if (state.count > 0) button.classList.add('active')
+    else if (!state.open) button.classList.add('no-comment')
+    if (state.open) button.classList.add('is-open')
+    this.registerTapEvent(button, (event) => {
+      event.stopPropagation()
+      this.host.toggleRunningComments?.(inst)
     })
   }
 

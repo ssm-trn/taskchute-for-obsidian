@@ -16,7 +16,12 @@
   kept apart on purpose, because running them together starves the integration suites of
   processes and makes them fail spuriously.
 - After any change to TaskChute Plus, run the on-device E2E pass with the
-  `obsidian-e2e-tester` skill and confirm PASS before reporting the work as done.
+  `obsidian-e2e-tester` skill (`.claude/skills/obsidian-e2e-tester/`, which runs
+  `npm run test:e2e`) and confirm PASS before reporting the work as done.
+- When a video of a feature or a fix is wanted, follow the `obsidian-video-recorder` skill
+  (`.claude/skills/obsidian-video-recorder/`, which runs `npm run record:video`): one
+  scene per operation in the issue's own list, every scene checked, and whatever was
+  faked named on the page.
 - Where documents go:
   - Requirements and specs → `.kiro/steering/`
   - Scratch notes and implementation checklists → `tmp/`
@@ -96,6 +101,31 @@ Notes:
   so release artifacts always land at the repo root.
 - If iCloud is slow to propagate, opening the folder in Finder nudges the transfer.
 
+### Beta releases for BRAT testers
+
+`.github/workflows/release-beta.yml` (Actions → "Beta Release (manual)") publishes a
+GitHub **prerelease** that only BRAT users receive. Obsidian's own updater reads
+`manifest.json` at `main`'s HEAD, and the workflow writes to no branch, so regular users
+are not offered it.
+
+- Run it from any branch ("Use workflow from") to try a change on a device before merging.
+  It runs the same gates as the stable release.
+- The version is the next stable version plus `-beta.N`: `main` at `2.2.16` with `patch`
+  gives `2.2.17-beta.1`, then `-beta.2`, … across all branches. The tag points at the
+  dispatched commit; the beta version exists only in the attached `manifest.json`.
+- The release notes name the branch, commit, build number, and open PR.
+
+Installing on a device (BRAT v1.1.0 or later):
+
+1. Install **BRAT** from Community plugins and enable it.
+2. BRAT → "Add beta plugin" → `hiroyaiizuka/taskchute-for-obsidian`, and pick the beta
+   version (or "Latest version", which includes prereleases).
+3. Settings → TaskChute Plus → Version shows e.g. `2.2.17-beta.1 (620)` — that is the
+   tag and build number in the release notes.
+
+Once the stable `2.2.17` ships it supersedes every `2.2.17-beta.N`; until then, betas
+update only through BRAT.
+
 ## Build & test
 
 ```bash
@@ -104,6 +134,8 @@ npm run dev    # esbuild --watch
 npm run build  # production bundle
 npm run test:unit        # Jest (ts-jest, jsdom)
 npm run test:integration # Jest, *.integration.test.ts only (real processes, PTYs, sockets)
+npm run test:e2e         # Playwright against a real Obsidian desktop app (tests/e2e/; Linux x64, macOS, Windows)
+npm run record:video     # Captioned, narrated walkthrough videos (tests/e2e/recording/; macOS, Windows, Linux)
 ```
 
 - The Husky pre-commit hook runs only `eslint` on staged files via `lint-staged`.
@@ -140,6 +172,17 @@ npm run test:integration # Jest, *.integration.test.ts only (real processes, PTY
 - Keep the plugin small. Avoid large dependencies; prefer browser-compatible packages.
 - Release artifacts must end up at the top level of the plugin folder in the vault
   (`main.js`, `manifest.json`, `styles.css`).
+
+### Import paths
+
+- `@/*` maps to `src/*`, and `@tests/*` to `tests/*` in the test project. Declared as
+  `paths` in `tsconfig.json` / `tsconfig.test.json` and mirrored in `jest.config.js`
+  `moduleNameMapper`. esbuild reads the tsconfig itself, so there is nothing to configure
+  in `esbuild.config.mjs`.
+- Within one tree, `./sibling` and `../neighbour` stay relative; two levels up or more
+  uses the alias. Crossing between `src/` and `tests/` always uses the alias. Keeping the
+  one-level hop relative is what lets a whole feature folder be moved without editing its
+  insides. `no-restricted-imports` enforces this for both trees.
 
 ### Source layout
 

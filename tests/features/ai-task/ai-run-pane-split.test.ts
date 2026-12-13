@@ -20,11 +20,12 @@ import {
   SPLIT_MIN_PANEL_WIDTH_PX,
   TERMINAL_FALLBACK_COLS,
   TERMINAL_FALLBACK_ROWS,
-} from '../../../src/features/ai-task/ui/AiRunPaneController'
-import type { AiRunPaneControllerHost } from '../../../src/features/ai-task/ui/AiRunPaneController'
-import type { AiRunChangeType } from '../../../src/features/ai-task/services/AiTaskManager'
-import type { TerminalViewAdapterLike } from '../../../src/features/ai-task/ui/TerminalViewAdapter'
-import type { AiRunRecord } from '../../../src/features/ai-task/types'
+} from '@/features/ai-task/ui/AiRunPaneController'
+import type { AiRunPaneControllerHost } from '@/features/ai-task/ui/AiRunPaneController'
+import type { AiRunChangeType } from '@/features/ai-task/services/AiTaskManager'
+import type { TerminalViewAdapterLike } from '@/features/ai-task/ui/TerminalViewAdapter'
+import type { AiRunRecord } from '@/features/ai-task/types'
+import type { AgentSessionListItem } from '@/features/ai-task/sessions/AgentSessionHistory'
 
 type ChangeListener = (record: AiRunRecord, changeType?: AiRunChangeType) => void
 type TerminalDataListener = (chunk: string) => void
@@ -76,12 +77,21 @@ class FakeManager {
   readonly stopRun = jest.fn()
   readonly followUp = jest.fn(() => Promise.resolve())
   readonly sendTerminalInput = jest.fn()
-  /** Mirrors the real manager: drops a finished run's record for good */
+  /**
+   * Mirrors the real manager: drops a finished run's record for good, or
+   * keeps it (viewClosed) while runs opened beside it remain, and drops a
+   * kept parent with the last of them.
+   */
   readonly releaseRun = jest.fn((runId: string): void => {
-    const index = this.records.findIndex((record) => record.id === runId)
-    if (index >= 0) {
-      this.records.splice(index, 1)
+    const record = this.getRun(runId)
+    if (!record) return
+    if (this.records.some((other) => other.parentRunId === runId)) {
+      record.viewClosed = true
+      return
     }
+    this.records.splice(this.records.indexOf(record), 1)
+    const parent = record.parentRunId ? this.getRun(record.parentRunId) : undefined
+    if (parent?.viewClosed) this.releaseRun(parent.id)
   })
   failNextShellStart: Error | null = null
   private shellSequence = 0
@@ -257,7 +267,61 @@ describe('AiRunPaneController split panels', () => {
     controller = new AiRunPaneController(host)
   })
 
+  describe('the host hears of every session the pane shows', () => {
+    test('a session opened with + or split is reported like one picked in the list', () => {
+      const shown: string[] = []
+      controller = new AiRunPaneController({ ...host, onRunShown: (runId: string) => shown.push(runId) })
+      controller.mount(container)
+      manager.emit(createRun({ id: 'run-a' }))
+      setContainerWidth(RUN_SIDEBAR_WIDTH_PX + SPLIT_MIN_PANEL_WIDTH_PX * 2)
+      container.querySelector<HTMLElement>('.ai-run-pane__add')!.click()
+      splitButton()!.click()
+      const started = manager.startShellSession.mock.results.map((result) => (result.value as { id: string }).id)
+      expect(started).toHaveLength(2)
+      expect(shown).toEqual(expect.arrayContaining(started))
+    })
+  })
+
   describe('split button', () => {
+    test('draws neither split nor + where the manager cannot host shell sessions', () => {
+      Object.assign(manager, { supportsShellSessions: () => false })
+      controller.mount(container)
+      manager.emit(createRun())
+
+      expect(splitButton()).toBeNull()
+      expect(container.querySelector('.ai-run-pane__add')).toBeNull()
+      expect(container.querySelector('.ai-run-pane__expand')).not.toBeNull()
+      expect(container.querySelector('.ai-run-pane__actions')).not.toBeNull()
+    })
+
+    test('draws + and split once the Windows probe proves shell sessions, in their usual places', async () => {
+      let supported = false
+      let settle: () => void = () => undefined
+      Object.assign(manager, {
+        supportsShellSessions: () => supported,
+        settleShellSessionSupport: () =>
+          new Promise<void>((resolve) => {
+            settle = () => {
+              supported = true
+              resolve()
+            }
+          }),
+      })
+      controller.mount(container)
+      manager.emit(createRun())
+      expect(splitButton()).toBeNull()
+
+      settle()
+      await Promise.resolve()
+      await Promise.resolve()
+
+      const add = container.querySelector('.ai-run-pane__add')
+      const actions = container.querySelector('.ai-run-pane__actions')
+      expect(add?.nextElementSibling).toBe(actions)
+      expect(actions?.firstElementChild).toBe(splitButton())
+      expect(container.querySelectorAll('.ai-run-pane__add')).toHaveLength(1)
+    })
+
     test('keeps split local to the panel and expand global in the AI Runs header', () => {
       controller.mount(container)
       manager.emit(createRun())
@@ -371,6 +435,68 @@ describe('AiRunPaneController split panels', () => {
       expect(panels()).toHaveLength(2)
     })
 
+    test('once split, the sidebar cannot be dragged wide enough to squeeze the panels', () => {
+      controller.mount(container)
+      manager.emit(createRun())
+      const layout = container.querySelector<HTMLElement>('.ai-run-pane__layout')!
+      Object.defineProperty(layout, 'clientWidth', { configurable: true, value: 1000 })
+      const handle = container.querySelector<HTMLElement>('.ai-run-pane__sidebar-resizer')!
+      const widthProperty = (): string =>
+        container.querySelector<HTMLElement>('.ai-run-pane')!.style.getPropertyValue('--tc-ai-sidebar-width')
+      const drag = (toX: number): void => {
+        for (const [type, x] of [['pointerdown', 500], ['pointermove', toX], ['pointerup', toX]] as const) {
+          const event = new MouseEvent(type, { clientX: x, bubbles: true, button: 0 })
+          Object.defineProperty(event, 'pointerId', { value: 1 })
+          handle.dispatchEvent(event)
+        }
+      }
+
+      // One panel: half the row, 500px, capped at 480px.
+      drag(900)
+      expect(widthProperty()).toBe('480px')
+      drag(100)
+      expect(widthProperty()).toBe('80px')
+
+      splitButton()?.click()
+      expect(panels()).toHaveLength(2)
+
+      // Two panels keep 320px each: 1000 - 640 = 360px for the sidebar.
+      drag(900)
+      expect(widthProperty()).toBe('360px')
+      expect(handle.getAttribute('aria-valuemax')).toBe(String(1000 - SPLIT_MIN_PANEL_WIDTH_PX * 2))
+      handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+      expect(widthProperty()).toBe('360px')
+    })
+
+    test('a sidebar drag refits the terminal once, when it settles, not per snap crossing', () => {
+      controller.mount(container)
+      manager.emit(createRun())
+      const adapter = adapters[0]
+      const handle = container.querySelector<HTMLElement>('.ai-run-pane__sidebar-resizer')!
+      const send = (type: string, x: number): void => {
+        const event = new MouseEvent(type, { clientX: x, bubbles: true, button: 0 })
+        Object.defineProperty(event, 'pointerId', { value: 1 })
+        handle.dispatchEvent(event)
+      }
+      adapter.fit.mockClear()
+
+      send('pointerdown', 500)
+      // Closed, open, closed, open again: four snap crossings.
+      for (const x of [300, 450, 300, 450]) send('pointermove', x)
+      expect(adapter.fit).not.toHaveBeenCalled()
+      send('pointerup', 450)
+      expect(adapter.fit).toHaveBeenCalled()
+
+      // Cancelled after crossing: one refit, back where it started.
+      adapter.fit.mockClear()
+      send('pointerdown', 500)
+      send('pointermove', 300)
+      expect(adapter.fit).not.toHaveBeenCalled()
+      send('pointercancel', 300)
+      expect(adapter.fit).toHaveBeenCalledTimes(1)
+      expect(container.querySelector('.ai-run-pane')!.classList.contains('is-sidebar-collapsed')).toBe(false)
+    })
+
     test('a shell start failure rolls the split back with a Notice and a clean sidebar', () => {
       controller.mount(container)
       manager.emit(createRun({ id: 'run-a' }))
@@ -396,6 +522,31 @@ describe('AiRunPaneController split panels', () => {
     })
   })
 
+  describe('the collapsed tab row', () => {
+    const pane = () => container.querySelector('.ai-run-pane')
+    const collapse = () =>
+      container.querySelector<HTMLButtonElement>('.ai-run-pane__collapse')?.click()
+
+    test('pressing ＋ on it opens the pane before the new shell starts', () => {
+      controller.mount(container)
+      manager.emit(createRun({ id: 'run-a' }))
+      collapse()
+      expect(pane()?.classList.contains('is-collapsed')).toBe(true)
+
+      let collapsedWhenStarted: boolean | undefined
+      const start = manager.startShellSession.getMockImplementation()!
+      manager.startShellSession.mockImplementationOnce((options) => {
+        collapsedWhenStarted = pane()?.classList.contains('is-collapsed')
+        return start(options)
+      })
+      container.querySelector<HTMLButtonElement>('.ai-run-pane__add')?.click()
+
+      expect(manager.startShellSession).toHaveBeenCalledTimes(1)
+      expect(collapsedWhenStarted).toBe(false)
+      expect(pane()?.classList.contains('is-collapsed')).toBe(false)
+    })
+  })
+
   describe('carried fixes: PTY sizing excludes the run sidebar', () => {
     function setParentHeight(height: number): void {
       Object.defineProperty(document.body, 'clientHeight', {
@@ -411,10 +562,11 @@ describe('AiRunPaneController split panels', () => {
       setParentHeight(500)
 
       // cols: (1000 total - 180 sidebar - 16 horizontal inset) / 8 px cells
-      // rows: (500 * 0.4 pane share - 64 vertical chrome) / 17 px cells —
-      // the vertical inset must cover the pane header (~26px), the panel
-      // tab strip (27px incl. border), and the pane borders.
-      expect(controller.computeTerminalSize()).toEqual({ cols: 100, rows: 8 })
+      // rows: (500 * 0.5 pane share - 35 vertical chrome) / 17 px cells —
+      // the vertical inset covers the splitter (6px), the pane's top and
+      // bottom borders and the tab row (25px incl. border), which the pane's
+      // own controls share.
+      expect(controller.computeTerminalSize()).toEqual({ cols: 100, rows: 12 })
     })
 
     test('a split spawns the shell with the sidebar-excluded per-panel size', () => {
@@ -430,7 +582,7 @@ describe('AiRunPaneController split panels', () => {
       expect(panels()).toHaveLength(2)
       expect(manager.startShellSession).toHaveBeenCalledWith({
         cols: 38, // (320 panel - 16 horizontal inset) / 8 px cells
-        rows: 8,
+        rows: 12,
         name: 'Terminal',
         parentRunId: 'run-a',
       })
@@ -465,7 +617,7 @@ describe('AiRunPaneController split panels', () => {
 
       container
         .querySelector<HTMLButtonElement>(
-          '.ai-run-pane__run[data-run-id="run-a"] .ai-run-pane__run-close',
+          '.ai-run-pane__tab[data-run-id="run-a"] .ai-run-pane__tab-close',
         )
         ?.click()
 
@@ -474,11 +626,194 @@ describe('AiRunPaneController split panels', () => {
       // screen as a dead panel.
       expect(panels()).toHaveLength(1)
       expect(panelTab(panels()[0])?.getAttribute('data-run-id')).toBe('shell-1')
-      expect(rows()).toHaveLength(0)
+      // run-a's row stays for shell-1, opened beside it (LEV-382), with a ×
+      // that closes what is left (LEV-383).
+      expect(rows()).toHaveLength(1)
+      expect(rows()[0].querySelector('.ai-run-pane__run-close')).not.toBeNull()
       expect(adapters[1].disposed).toBe(false)
       expect(
         container.querySelector('.ai-run-pane')?.classList.contains('is-hidden'),
       ).toBe(false)
+    })
+  })
+
+  // LEV-384: closing the task on screen moves on to another task the way a
+  // row click does — its workspace and terminals come up with it.
+  describe('closing the task on screen', () => {
+    const tabRunIds = (): Array<string | null> =>
+      Array.from(
+        panels()[0].querySelectorAll<HTMLElement>('.ai-run-pane__tab'),
+        (tab) => tab.getAttribute('data-run-id'),
+      )
+    const showTask = (runId: string): void =>
+      container
+        .querySelector<HTMLElement>(`.ai-run-pane__run[data-run-id="${runId}"]`)
+        ?.click()
+    const finish = (runId: string): void => {
+      const record = manager.getRun(runId)
+      if (!record) throw new Error(`${runId} missing`)
+      record.status = 'stopped'
+      manager.emit(record)
+      manager.emit(record, 'persisted')
+    }
+    const bodyOf = (runId: string): HTMLElement | null =>
+      container.querySelector<HTMLElement>(`.ai-run-pane__body[data-run-id="${runId}"]`)
+    /** Whether a live terminal view is open in the run's body. */
+    const hasTerminal = (runId: string): boolean =>
+      adapters.some(
+        (adapter) =>
+          !adapter.disposed &&
+          bodyOf(runId)?.contains(adapter.opened?.container ?? null) === true,
+      )
+
+    test("brings the next task's terminal up, though it was never shown since the pane was built", () => {
+      // Runs that were already there when the pane mounted: only the one it
+      // shows gets a terminal.
+      manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+      manager.emit(createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }))
+      controller.mount(container)
+      expect(adapters).toHaveLength(1)
+
+      finish('run-a')
+
+      expect(tabRunIds()).toEqual(['run-b'])
+      expect(rows()[0]?.getAttribute('aria-selected')).toBe('true')
+      expect(adapters).toHaveLength(2)
+      expect(bodyOf('run-b')?.contains(adapters[1].opened?.container ?? null)).toBe(true)
+    })
+
+    test('leaves the keyboard where it is unless it was in the pane', () => {
+      manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+      manager.emit(createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }))
+      manager.emit(createRun({ id: 'run-c', taskName: 'AI Daily', taskPath: 'TASKS/c.md' }))
+      controller.mount(container)
+      const note = document.body.createEl('input')
+
+      // Typing in a note: the task stops on its own and the next one (the
+      // latest, run-c) comes up, but its terminal does not take the keyboard.
+      note.focus()
+      finish('run-a')
+      expect(tabRunIds()).toEqual(['run-c'])
+      expect(adapters[1].focus).not.toHaveBeenCalled()
+      expect(document.activeElement).toBe(note)
+
+      // With the keyboard nowhere in particular (the closed tab took it
+      // along), the next terminal takes it.
+      note.blur()
+      finish('run-c')
+      expect(tabRunIds()).toEqual(['run-b'])
+      expect(adapters[2].focus).toHaveBeenCalled()
+      note.remove()
+    })
+
+    test('leaves the keyboard in a note when a split terminal moves into the primary panel', () => {
+      controller.mount(container)
+      manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+      manager.emit(createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }))
+      showTask('run-a')
+      splitButton()?.click()
+      panels()[0].querySelector<HTMLElement>('.ai-run-pane__tab[data-run-id="run-a"]')?.click()
+      const splitTerminal = adapters.find((adapter) =>
+        bodyOf('shell-1')?.contains(adapter.opened?.container ?? null),
+      )
+      if (!splitTerminal) throw new Error('split terminal missing')
+      splitTerminal.focus.mockClear()
+      const note = document.body.createEl('input')
+      note.focus()
+
+      // The task stops on its own: its split terminal takes the primary
+      // panel, and the keyboard stays in the note.
+      finish('run-a')
+
+      expect(tabRunIds()).toEqual(['shell-1'])
+      expect(splitTerminal.focus).not.toHaveBeenCalled()
+      expect(document.activeElement).toBe(note)
+      note.remove()
+    })
+
+    test("brings back the tab the next task had selected", () => {
+      controller.mount(container)
+      manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+      manager.emit(createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }))
+      showTask('run-b')
+      container.querySelector<HTMLButtonElement>('.ai-run-pane__add')?.click()
+      expect(panelTab(panels()[0])?.getAttribute('data-run-id')).toBe('shell-1')
+      showTask('run-a')
+
+      finish('run-a')
+
+      expect(tabRunIds()).toEqual(['run-b', 'shell-1'])
+      expect(panelTab(panels()[0])?.getAttribute('data-run-id')).toBe('shell-1')
+    })
+
+    test('ends on the next task after the last tab beside a closed task tab goes', () => {
+      manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+      manager.emit(createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }))
+      controller.mount(container)
+      container.querySelector<HTMLButtonElement>('.ai-run-pane__add')?.click()
+      // The task's own tab closes (its row stays), then the terminal beside it.
+      finish('run-a')
+      expect(tabRunIds()).toEqual(['shell-1'])
+
+      finish('shell-1')
+
+      expect(rows().map((row) => row.getAttribute('data-run-id'))).toEqual(['run-b'])
+      expect(tabRunIds()).toEqual(['run-b'])
+      expect(hasTerminal('run-b')).toBe(true)
+    })
+
+    test("ends on the next task after the row's × closes every tab of the task", async () => {
+      Object.assign(host, { confirm: jest.fn(() => Promise.resolve(true)) })
+      manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+      manager.emit(createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }))
+      controller.mount(container)
+      container.querySelector<HTMLButtonElement>('.ai-run-pane__add')?.click()
+
+      container
+        .querySelector<HTMLButtonElement>('.ai-run-pane__run[data-run-id="run-a"] .ai-run-pane__run-close')
+        ?.click()
+      for (let i = 0; i < 5; i += 1) await Promise.resolve()
+      finish('run-a')
+      finish('shell-1')
+
+      expect(rows().map((row) => row.getAttribute('data-run-id'))).toEqual(['run-b'])
+      expect(tabRunIds()).toEqual(['run-b'])
+      expect(hasTerminal('run-b')).toBe(true)
+    })
+
+    test("brings the next task's split panel up with it", () => {
+      controller.mount(container)
+      manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+      manager.emit(createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }))
+      showTask('run-b')
+      splitButton()?.click()
+      expect(visiblePanels()).toHaveLength(2)
+      showTask('run-a')
+      expect(visiblePanels()).toHaveLength(1)
+
+      finish('run-a')
+
+      expect(tabRunIds()).toEqual(['run-b'])
+      expect(visiblePanels()).toHaveLength(2)
+      expect(panelTab(visiblePanels()[1])?.getAttribute('data-run-id')).toBe('shell-1')
+    })
+
+    test('stays on the task while it still has a tab in a split panel', () => {
+      controller.mount(container)
+      manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+      manager.emit(createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }))
+      showTask('run-a')
+      splitButton()?.click()
+      // The task's own tab, selected in the primary panel, closes.
+      panels()[0].querySelector<HTMLElement>('.ai-run-pane__tab[data-run-id="run-a"]')?.click()
+
+      finish('run-a')
+
+      // The split terminal moves into the primary panel; the other task
+      // stays where it was.
+      expect(panels()).toHaveLength(1)
+      expect(tabRunIds()).toEqual(['shell-1'])
+      expect(panelTab(panels()[0])?.getAttribute('data-run-id')).toBe('shell-1')
     })
   })
 
@@ -1194,7 +1529,7 @@ describe('AiRunPaneController split panels', () => {
       expect(panelTab(panels()[0])?.getAttribute('data-run-id')).toBe('run-a')
     })
 
-    test('closing a parent AI run also stops and removes its owned shell tabs', () => {
+    test("closing a parent AI run's tab leaves its shell tabs running, under its row until the last one closes", () => {
       controller.mount(container)
       const parent = createRun({ id: 'run-a', cwd: '/workspace/project' })
       manager.emit(parent)
@@ -1206,20 +1541,28 @@ describe('AiRunPaneController split panels', () => {
 
       container
         .querySelector<HTMLButtonElement>(
-          '.ai-run-pane__run[data-run-id="run-a"] .ai-run-pane__run-close',
+          '.ai-run-pane__tab[data-run-id="run-a"] .ai-run-pane__tab-close',
         )
         ?.click()
+      manager.emit(parent, 'persisted')
 
-      // The parent view (and its live terminal snapshot provider) stays until
-      // persistence completes; only then does owned-shell teardown begin.
+      // LEV-382: only the parent's own view goes. The shell beside it keeps
+      // running, and the parent's row stays as the way back to it.
       expect(manager.stopRun).not.toHaveBeenCalledWith('shell-1')
       expect(rows()).toHaveLength(1)
-      manager.emit(parent, 'persisted')
-      expect(manager.stopRun).toHaveBeenCalledWith('shell-1')
-      expect(rows()).toHaveLength(0)
+      expect(manager.getRun('run-a')?.viewClosed).toBe(true)
+      expect(
+        Array.from(container.querySelectorAll('.ai-run-pane__tab'), (tab) =>
+          tab.getAttribute('data-run-id'),
+        ),
+      ).toEqual(['shell-1'])
+
+      // The row goes with the last shell beside it.
       shell.status = 'stopped'
       manager.emit(shell)
       manager.emit(shell, 'persisted')
+      expect(rows()).toHaveLength(0)
+      expect(manager.getRun('run-a')).toBeUndefined()
       expect(container.querySelectorAll('.ai-run-pane__tab')).toHaveLength(0)
       expect(
         container.querySelector('.ai-run-pane')?.classList.contains('is-hidden'),
@@ -1334,6 +1677,604 @@ describe('AiRunPaneController split panels', () => {
       expect(adapters[0].disposed).toBe(true)
       expect(adapters[1].disposed).toBe(true)
       expect(container.querySelector('.ai-run-pane')).toBeNull()
+    })
+  })
+
+  // LEV-381: a session resumed from the history joins the task shown, as +
+  // does, instead of taking over the panel as a tab set of its own.
+  describe('a session resumed from the history', () => {
+    const SESSION: AgentSessionListItem = {
+      host: 'claude',
+      id: 'session-1',
+      path: '/home/.claude/projects/p/session-1.jsonl',
+      cwd: '/vault',
+      title: 'weekly-journal',
+      updatedAt: Date.now(),
+      archived: false,
+    }
+
+    const tabRunIds = (): Array<string | null> =>
+      Array.from(
+        panels()[0].querySelectorAll<HTMLElement>('.ai-run-pane__tab'),
+      ).map((tab) => tab.getAttribute('data-run-id'))
+    const showTask = (runId: string): void =>
+      container
+        .querySelector<HTMLElement>(`.ai-run-pane__run[data-run-id="${runId}"]`)
+        ?.click()
+    const flush = async (): Promise<void> => {
+      for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    }
+
+    let resumeAgentSession: jest.Mock
+
+    beforeEach(() => {
+      let sequence = 0
+      resumeAgentSession = jest.fn(
+        (options: { name: string; cwd: string; parentRunId?: string }) => {
+          sequence += 1
+          const record: AiRunRecord = {
+            id: `resumed-${sequence}`,
+            taskPath: '',
+            taskName: options.name,
+            cwd: options.cwd,
+            parentRunId: options.parentRunId,
+            host: 'shell',
+            mode: 'terminal',
+            status: 'running',
+            startedAt: Date.now(),
+            events: [],
+          }
+          manager.emit(record)
+          return Promise.resolve(record)
+        },
+      )
+      Object.assign(manager, {
+        resumeAgentSession,
+        supportsSessionResume: () => true,
+        getSessionHistory: () => ({
+          folder: '/vault',
+          history: {
+            canResume: () => Promise.resolve(true),
+            refresh: () => Promise.resolve(),
+            prepareSearch: () => Promise.resolve(),
+            page: () => Promise.resolve({ items: [SESSION], nextCursor: null }),
+          },
+        }),
+      })
+    })
+
+    async function resumeFromHistory(): Promise<void> {
+      container.querySelector<HTMLElement>('.ai-run-pane__sidebar-history')?.click()
+      await flush()
+      container.querySelector<HTMLElement>('.ai-session-history__resume')?.click()
+      await flush()
+      container.querySelector<HTMLElement>('.ai-run-pane__sidebar-history')?.click()
+    }
+
+    test('opens beside the task tab and stays there across task switches', async () => {
+      controller.mount(container)
+      manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+      manager.emit(
+        createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }),
+      )
+      showTask('run-a')
+
+      await resumeFromHistory()
+
+      expect(resumeAgentSession).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: 'session-1', parentRunId: 'run-a' }),
+      )
+      expect(tabRunIds()).toEqual(['run-a', 'resumed-1'])
+      expect(panelTab(panels()[0])?.getAttribute('data-run-id')).toBe('resumed-1')
+
+      showTask('run-b')
+      expect(tabRunIds()).toEqual(['run-b'])
+      showTask('run-a')
+      expect(tabRunIds()).toEqual(['run-a', 'resumed-1'])
+      expect(panelTab(panels()[0])?.getAttribute('data-run-id')).toBe('resumed-1')
+    })
+
+    test('resumed from a + terminal, it joins that terminal’s task', async () => {
+      controller.mount(container)
+      manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+      container.querySelector<HTMLButtonElement>('.ai-run-pane__add')?.click()
+
+      await resumeFromHistory()
+
+      expect(resumeAgentSession).toHaveBeenCalledWith(
+        expect.objectContaining({ parentRunId: 'run-a' }),
+      )
+      expect(tabRunIds()).toEqual(['run-a', 'shell-1', 'resumed-1'])
+    })
+
+    test('stays open when the task it joined is closed, as a + terminal does', async () => {
+      controller.mount(container)
+      const task = createRun({ id: 'run-a', taskName: 'AI Weekly Journal' })
+      manager.emit(task)
+      await resumeFromHistory()
+
+      task.status = 'succeeded'
+      manager.emit(task)
+      manager.emit(task, 'persisted')
+      container
+        .querySelector<HTMLButtonElement>('.ai-run-pane__tab[data-run-id="run-a"] .ai-run-pane__tab-close')
+        ?.click()
+
+      expect(manager.stopRun).not.toHaveBeenCalledWith('resumed-1')
+      expect(tabRunIds()).toEqual(['resumed-1'])
+      expect(rows()).toHaveLength(1)
+    })
+
+    // LEV-382: AI Weekly Journal with a resumed session and a + terminal
+    // beside it; the × on the task's own tab used to close all three.
+    test("the task tab's × closes that tab only; its row leads back to the rest", async () => {
+      controller.mount(container)
+      const task = createRun({ id: 'run-a', taskName: 'AI Weekly Journal' })
+      manager.emit(task)
+      manager.emit(
+        createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }),
+      )
+      showTask('run-a')
+      await resumeFromHistory()
+      container.querySelector<HTMLButtonElement>('.ai-run-pane__add')?.click()
+      expect(tabRunIds()).toEqual(['run-a', 'resumed-1', 'shell-1'])
+
+      // The task's own tab, selected, then its ×: the task stops, and once
+      // its log is written only its tab goes.
+      container.querySelector<HTMLElement>('.ai-run-pane__tab[data-run-id="run-a"]')?.click()
+      container
+        .querySelector<HTMLButtonElement>('.ai-run-pane__tab[data-run-id="run-a"] .ai-run-pane__tab-close')
+        ?.click()
+      expect(manager.stopRun).toHaveBeenCalledWith('run-a')
+      task.status = 'stopped'
+      manager.emit(task)
+      manager.emit(task, 'persisted')
+
+      expect(manager.stopRun).not.toHaveBeenCalledWith('resumed-1')
+      expect(manager.stopRun).not.toHaveBeenCalledWith('shell-1')
+      expect(tabRunIds()).toEqual(['resumed-1', 'shell-1'])
+      // The tab beside the closed one is shown.
+      expect(panelTab(panels()[0])?.getAttribute('data-run-id')).toBe('resumed-1')
+      // The row stays, with a × for the tabs that remain (LEV-383).
+      const row = container.querySelector('.ai-run-pane__run[data-run-id="run-a"]')
+      expect(row).not.toBeNull()
+      expect(row?.querySelector('.ai-run-pane__run-close')).not.toBeNull()
+
+      // Over to the other task and back: the row shows them again.
+      showTask('run-b')
+      expect(tabRunIds()).toEqual(['run-b'])
+      showTask('run-a')
+      expect(tabRunIds()).toEqual(['resumed-1', 'shell-1'])
+      expect(panelTab(panels()[0])?.getAttribute('data-run-id')).toBe('resumed-1')
+
+      // The row goes with the last of them.
+      for (const runId of ['shell-1', 'resumed-1']) {
+        const record = manager.getRun(runId)
+        if (!record) throw new Error(`${runId} missing`)
+        record.status = 'stopped'
+        manager.emit(record)
+        manager.emit(record, 'persisted')
+      }
+      expect(container.querySelector('.ai-run-pane__run[data-run-id="run-a"]')).toBeNull()
+      expect(manager.getRun('run-a')).toBeUndefined()
+      expect(rows().map((r) => r.getAttribute('data-run-id'))).toEqual(['run-b'])
+    })
+
+    test('after a remount, a task whose tab was closed comes back as the row of the tabs beside it', () => {
+      manager.emit(
+        createRun({ id: 'run-a', taskName: 'AI Weekly Journal', status: 'stopped', viewClosed: true }),
+      )
+      manager.emit(
+        createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }),
+      )
+      manager.emit(
+        createRun({
+          id: 'resumed-1',
+          taskPath: '',
+          taskName: 'weekly-journal',
+          host: 'shell',
+          parentRunId: 'run-a',
+        }),
+      )
+
+      controller.mount(container)
+
+      expect(rows().map((r) => r.getAttribute('data-run-id'))).toEqual(['run-a', 'run-b'])
+      expect(manager.getRun('run-a')).toBeDefined()
+      showTask('run-a')
+      expect(tabRunIds()).toEqual(['resumed-1'])
+      showTask('run-b')
+      expect(tabRunIds()).toEqual(['run-b'])
+    })
+
+    // LEV-383: the row's × asks, then closes every tab of the row.
+    describe("the row's ×", () => {
+      const pressRowClose = (runId: string): void =>
+        container
+          .querySelector<HTMLButtonElement>(`.ai-run-pane__run[data-run-id="${runId}"] .ai-run-pane__run-close`)
+          ?.click()
+      const finish = (runId: string): void => {
+        const record = manager.getRun(runId)
+        if (!record) throw new Error(`${runId} missing`)
+        record.status = 'stopped'
+        manager.emit(record)
+        manager.emit(record, 'persisted')
+      }
+
+      let answer: boolean
+      let confirm: jest.Mock
+
+      beforeEach(() => {
+        answer = false
+        confirm = jest.fn(() => Promise.resolve(answer))
+        Object.assign(host, { confirm })
+      })
+
+      async function journalWithTwoBeside(): Promise<void> {
+        controller.mount(container)
+        manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+        manager.emit(
+          createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }),
+        )
+        showTask('run-a')
+        await resumeFromHistory()
+        container.querySelector<HTMLButtonElement>('.ai-run-pane__add')?.click()
+        expect(tabRunIds()).toEqual(['run-a', 'resumed-1', 'shell-1'])
+      }
+
+      test('asks first, naming the task and each tab; no leaves everything as it was', async () => {
+        await journalWithTwoBeside()
+
+        pressRowClose('run-a')
+        await flush()
+
+        expect(confirm).toHaveBeenCalledTimes(1)
+        const options = confirm.mock.calls[0]?.[0] as {
+          title: string
+          message: string
+          description: string
+          confirmText: string
+          destructive: boolean
+        }
+        expect(options.title).toBe('Close "AI Weekly Journal"?')
+        expect(options.message.split('\n')).toEqual([
+          "This closes all 3 of this row's tabs.",
+          '• AI Weekly Journal (running)',
+          '• 👑 weekly-journal (running)',
+          '• Terminal (running)',
+        ])
+        expect(options.description).toBe(
+          'Anything running is stopped. The task note and its run logs are kept.',
+        )
+        expect(options.confirmText).toBe('Close all')
+        expect(options.destructive).toBe(true)
+        expect(manager.stopRun).not.toHaveBeenCalled()
+        expect(tabRunIds()).toEqual(['run-a', 'resumed-1', 'shell-1'])
+      })
+
+      test('yes closes every tab of the row and the row with them; other rows stay', async () => {
+        await journalWithTwoBeside()
+        answer = true
+
+        pressRowClose('run-a')
+        await flush()
+
+        expect(manager.stopRun.mock.calls.map(([runId]) => runId as string).sort()).toEqual([
+          'resumed-1',
+          'run-a',
+          'shell-1',
+        ])
+        for (const runId of ['run-a', 'resumed-1', 'shell-1']) finish(runId)
+        expect(rows().map((r) => r.getAttribute('data-run-id'))).toEqual(['run-b'])
+        expect(manager.getRun('run-a')).toBeUndefined()
+        expect(tabRunIds()).toEqual(['run-b'])
+      })
+
+      test('a row whose own tab is closed closes the tabs that remain', async () => {
+        await journalWithTwoBeside()
+        container
+          .querySelector<HTMLButtonElement>('.ai-run-pane__tab[data-run-id="run-a"] .ai-run-pane__tab-close')
+          ?.click()
+        finish('run-a')
+        manager.stopRun.mockClear()
+        answer = true
+
+        pressRowClose('run-a')
+        await flush()
+
+        const options = confirm.mock.calls[0]?.[0] as { message: string }
+        expect(options.message.split('\n')[0]).toBe("This closes all 2 of this row's tabs.")
+        expect(manager.stopRun.mock.calls.map(([runId]) => runId as string).sort()).toEqual([
+          'resumed-1',
+          'shell-1',
+        ])
+        finish('resumed-1')
+        finish('shell-1')
+        expect(rows().map((r) => r.getAttribute('data-run-id'))).toEqual(['run-b'])
+      })
+
+      test("stops the task's timer once, for the task only", async () => {
+        const onStopAndCloseTaskRun = jest.fn()
+        Object.assign(host, { onStopAndCloseTaskRun })
+        await journalWithTwoBeside()
+        answer = true
+
+        pressRowClose('run-a')
+        await flush()
+
+        expect(onStopAndCloseTaskRun).toHaveBeenCalledTimes(1)
+        expect(onStopAndCloseTaskRun).toHaveBeenCalledWith(expect.objectContaining({ id: 'run-a' }))
+      })
+
+      test('what closes while the dialog is open is left alone', async () => {
+        const onStopAndCloseTaskRun = jest.fn()
+        Object.assign(host, { onStopAndCloseTaskRun })
+        let resolveAnswer: (value: boolean) => void = () => undefined
+        confirm.mockImplementation(
+          () => new Promise<boolean>((resolve) => {
+            resolveAnswer = resolve
+          }),
+        )
+        await journalWithTwoBeside()
+
+        pressRowClose('run-a')
+        await flush()
+        // The task stops on its own while the dialog is still up.
+        finish('run-a')
+        resolveAnswer(true)
+        await flush()
+
+        expect(manager.stopRun.mock.calls.map(([runId]) => runId as string).sort()).toEqual([
+          'resumed-1',
+          'shell-1',
+        ])
+        expect(onStopAndCloseTaskRun).not.toHaveBeenCalled()
+        finish('resumed-1')
+        finish('shell-1')
+        expect(rows().map((r) => r.getAttribute('data-run-id'))).toEqual(['run-b'])
+      })
+
+      test('a row with one finished tab says so, with nothing to stop', async () => {
+        controller.mount(container)
+        // A finished (not stopped) run keeps its tab until its ×.
+        const task = createRun({ id: 'run-a', taskName: 'AI Weekly Journal', status: 'succeeded' })
+        manager.emit(task)
+        manager.emit(task, 'persisted')
+        answer = true
+
+        pressRowClose('run-a')
+        await flush()
+
+        const options = confirm.mock.calls[0]?.[0] as { message: string; description: string }
+        expect(options.message.split('\n')).toEqual([
+          "This closes this row's tab.",
+          '• AI Weekly Journal',
+        ])
+        expect(options.description).toBe('The task note and its run logs are kept.')
+        expect(manager.stopRun).not.toHaveBeenCalled()
+        expect(rows()).toHaveLength(0)
+      })
+
+      test('closes a split panel beside the task as well', async () => {
+        controller.mount(container)
+        manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+        splitButton()?.click()
+        expect(panels()).toHaveLength(2)
+        answer = true
+
+        pressRowClose('run-a')
+        await flush()
+
+        expect(manager.stopRun.mock.calls.map(([runId]) => runId as string).sort()).toEqual([
+          'run-a',
+          'shell-1',
+        ])
+        finish('run-a')
+        finish('shell-1')
+        expect(rows()).toHaveLength(0)
+        expect(panels()).toHaveLength(1)
+        expect(
+          container.querySelector('.ai-run-pane')?.classList.contains('is-hidden'),
+        ).toBe(true)
+      })
+
+      test('a row left with no tab to show goes without asking', async () => {
+        // Its last terminal went while no pane was listening.
+        manager.emit(
+          createRun({ id: 'run-a', taskName: 'AI Weekly Journal', status: 'stopped', viewClosed: true }),
+        )
+        manager.emit(
+          createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }),
+        )
+        controller.mount(container)
+        expect(rows().map((r) => r.getAttribute('data-run-id'))).toEqual(['run-a', 'run-b'])
+
+        pressRowClose('run-a')
+        await flush()
+
+        expect(confirm).not.toHaveBeenCalled()
+        expect(rows().map((r) => r.getAttribute('data-run-id'))).toEqual(['run-b'])
+      })
+    })
+
+    // LEV-385: with no task running, a resumed session (and a + terminal
+    // beside it) belongs to no task. It used to have no row, so once a task
+    // started there was no way back to it.
+    describe('opened with no task', () => {
+      const rowIds = (): Array<string | null> =>
+        rows().map((r) => r.getAttribute('data-run-id'))
+      const selectedRowId = (): string | null =>
+        rows().find((r) => r.getAttribute('aria-selected') === 'true')?.getAttribute('data-run-id') ?? null
+
+      async function terminalsWithNoTask(): Promise<void> {
+        controller.mount(container)
+        await resumeFromHistory()
+        container.querySelector<HTMLButtonElement>('.ai-run-pane__add')?.click()
+        expect(manager.getRun('resumed-1')?.parentRunId).toBeUndefined()
+        expect(manager.getRun('shell-1')?.parentRunId).toBe('resumed-1')
+      }
+
+      test('the resumed session gets a row; the + terminal beside it does not', async () => {
+        await terminalsWithNoTask()
+
+        expect(rowIds()).toEqual(['resumed-1'])
+        expect(tabRunIds()).toEqual(['resumed-1', 'shell-1'])
+        expect(selectedRowId()).toBe('resumed-1')
+      })
+
+      test('a task started afterwards leaves their row to come back to', async () => {
+        await terminalsWithNoTask()
+
+        // As TaskChuteView does when a task starts.
+        manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+        controller.openRun('run-a')
+        expect(tabRunIds()).toEqual(['run-a'])
+        expect(rowIds()).toEqual(['resumed-1', 'run-a'])
+        expect(selectedRowId()).toBe('run-a')
+
+        showTask('resumed-1')
+        expect(tabRunIds()).toEqual(['resumed-1', 'shell-1'])
+        // The tab shown when the task took over is shown again.
+        expect(panelTab(panels()[0])?.getAttribute('data-run-id')).toBe('shell-1')
+        expect(selectedRowId()).toBe('resumed-1')
+        expect(manager.stopRun).not.toHaveBeenCalled()
+
+        showTask('run-a')
+        expect(tabRunIds()).toEqual(['run-a'])
+        expect(selectedRowId()).toBe('run-a')
+      })
+
+      test('closing the task on screen moves on to them', async () => {
+        await terminalsWithNoTask()
+        const task = createRun({ id: 'run-a', taskName: 'AI Weekly Journal' })
+        manager.emit(task)
+        controller.openRun('run-a')
+
+        task.status = 'succeeded'
+        manager.emit(task)
+        manager.emit(task, 'persisted')
+        container
+          .querySelector<HTMLButtonElement>('.ai-run-pane__tab[data-run-id="run-a"] .ai-run-pane__tab-close')
+          ?.click()
+
+        expect(rowIds()).toEqual(['resumed-1'])
+        expect(tabRunIds()).toEqual(['resumed-1', 'shell-1'])
+        expect(selectedRowId()).toBe('resumed-1')
+      })
+
+      test("their row's × is worded for terminals, and closes both", async () => {
+        const confirm: jest.Mock = jest.fn(() => Promise.resolve(true))
+        Object.assign(host, { confirm })
+        await terminalsWithNoTask()
+        manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+        controller.openRun('run-a')
+
+        const close = container.querySelector<HTMLButtonElement>(
+          '.ai-run-pane__run[data-run-id="resumed-1"] .ai-run-pane__run-close',
+        )
+        expect(close?.getAttribute('aria-label')).toBe("Close all of this row's tabs")
+        close?.click()
+        await flush()
+
+        const options = confirm.mock.calls[0]?.[0] as {
+          title: string
+          message: string
+          description?: string
+        }
+        expect(options.title).toBe('Close "👑 weekly-journal"?')
+        expect(options.message.split('\n')[0]).toBe("This closes all 2 of this row's tabs.")
+        expect(options.description).toBe('Anything running is stopped.')
+        expect(manager.stopRun.mock.calls.map(([runId]) => runId as string).sort()).toEqual([
+          'resumed-1',
+          'shell-1',
+        ])
+        for (const runId of ['resumed-1', 'shell-1']) {
+          const record = manager.getRun(runId)
+          if (!record) throw new Error(`${runId} missing`)
+          record.status = 'stopped'
+          manager.emit(record)
+          manager.emit(record, 'persisted')
+        }
+        expect(rowIds()).toEqual(['run-a'])
+        expect(manager.stopRun).not.toHaveBeenCalledWith('run-a')
+      })
+
+      // A task holds the panel's task slot behind their workspace; repairing
+      // the slot must not swap the strip to that task while they show.
+      const finish = (runId: string): void => {
+        const record = manager.getRun(runId)
+        if (!record) throw new Error(`${runId} missing`)
+        record.status = 'stopped'
+        manager.emit(record)
+        manager.emit(record, 'persisted')
+      }
+      const shownTab = (): string | null =>
+        panelTab(panels()[0])?.getAttribute('data-run-id') ?? null
+
+      test('a split closed among them leaves them on screen', async () => {
+        await terminalsWithNoTask()
+        manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+        controller.openRun('run-a')
+        showTask('resumed-1')
+
+        panels()[0].querySelector<HTMLButtonElement>('.ai-run-pane__split')?.click()
+        expect(manager.getRun('shell-2')?.parentRunId).toBe('resumed-1')
+        finish('shell-2')
+
+        expect(tabRunIds()).toEqual(['resumed-1', 'shell-1'])
+        expect(shownTab()).not.toBeNull()
+        expect(selectedRowId()).toBe('resumed-1')
+      })
+
+      test('a task stopping behind them leaves them on screen', async () => {
+        await terminalsWithNoTask()
+        manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+        controller.openRun('run-a')
+        manager.emit(
+          createRun({ id: 'run-b', taskName: 'AI Weekly Review', taskPath: 'TASKS/b.md' }),
+        )
+        controller.openRun('run-b')
+        showTask('resumed-1')
+
+        finish('run-b')
+
+        expect(rowIds()).toEqual(['resumed-1', 'run-a'])
+        expect(tabRunIds()).toEqual(['resumed-1', 'shell-1'])
+        expect(shownTab()).toBe('shell-1')
+        expect(selectedRowId()).toBe('resumed-1')
+        showTask('run-a')
+        expect(tabRunIds()).toEqual(['run-a'])
+      })
+
+      test('after a remount, the strip and the row match what is shown', async () => {
+        await terminalsWithNoTask()
+        manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+        controller.openRun('run-a')
+
+        controller.unmount()
+        controller.mount(container)
+
+        // They came back first, so they show; the task waits on its row.
+        expect(rowIds()).toEqual(['resumed-1', 'run-a'])
+        expect(tabRunIds()).toEqual(['resumed-1', 'shell-1'])
+        expect(shownTab()).toBe('resumed-1')
+        expect(selectedRowId()).toBe('resumed-1')
+        showTask('run-a')
+        expect(tabRunIds()).toEqual(['run-a'])
+        expect(selectedRowId()).toBe('run-a')
+      })
+
+      test('their row carries the terminal-row style', async () => {
+        await terminalsWithNoTask()
+        manager.emit(createRun({ id: 'run-a', taskName: 'AI Weekly Journal' }))
+
+        const classes = (runId: string): string[] =>
+          Array.from(
+            container.querySelector(`.ai-run-pane__run[data-run-id="${runId}"]`)?.classList ?? [],
+          )
+        expect(classes('resumed-1')).toContain('ai-run-pane__run--shell')
+        expect(classes('run-a')).not.toContain('ai-run-pane__run--shell')
+      })
     })
   })
 })

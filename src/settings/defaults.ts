@@ -7,10 +7,13 @@ export const DEFAULT_SETTINGS: TaskChuteSettings = {
   projectsFolder: null, // unset by default
   projectTitlePrefix: 'Project - ',
   projectTemplatePath: null,
+  projectBoardView: 'board',
+  goalFeatureEnabled: false,
+  goalsFolder: null,
+  goalTitlePrefix: 'Goal - ',
 
   useOrderBasedSort: true,
   slotKeys: {},
-  languageOverride: 'auto',
   aiRobotButtonEnabled: false,
   recipeFeatureEnabled: false,
   showTaskCreationAdvancedSettings: false,
@@ -25,13 +28,18 @@ export const DEFAULT_SETTINGS: TaskChuteSettings = {
   // Collapsible time slots
   collapsibleTimeSlots: false,
 
+  // The day's comments box (off until the user turns it on)
+  dayCommentsEnabled: false,
+
+  // A task's comments (while running and after completion), under its row (off until turned on)
+  rowCommentsEnabled: false,
+
   // AI Task defaults
   aiTaskEnabled: false,
-  aiTaskRunMode: 'terminal',
   aiTaskLogRetentionDays: 30,
-
-  // License (empty until the user activates)
-  licenseCode: undefined,
+  aiTaskDefaultHost: 'claude',
+  aiProjectTemplatePath: null,
+  aiGoalTemplatePath: null,
 
   // Google Calendar export (URL scheme push-only)
   googleCalendar: {

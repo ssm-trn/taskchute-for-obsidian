@@ -4,7 +4,6 @@ import type { TaskChuteSettings } from "./types"
 import type { PathService } from "./services/PathService"
 import type { RoutineAliasService } from "./features/routine/services/RoutineAliasService"
 import type DayStatePersistenceService from "./services/DayStatePersistenceService"
-import type { LocaleCoordinatorHandle } from "./app/context/PluginContext"
 import type { TaskChuteViewController } from "./app/taskchute/TaskChuteViewController"
 import type { ReminderSystemManager } from "./features/reminder/services/ReminderSystemManager"
 import type { AiTaskManager } from "./features/ai-task/services/AiTaskManager"
@@ -16,6 +15,7 @@ import { notifyAiTaskSettingsChanged } from "./features/ai-task/notifyAiTaskSett
 import {
   getSharedAiTaskManagersPendingDisposal,
   registerAiTaskAppShutdownCleanup,
+  retirePreviousReleaseAiTaskRuntime,
 } from "./features/ai-task/registerProcessCleanup"
 import { createAiTaskAmbientScheduler } from "./features/ai-task/AiTaskAmbientRuntime"
 import type { AiTaskAmbientScheduler } from "./features/ai-task/services/AiTaskAmbientScheduler"
@@ -27,6 +27,7 @@ import { VIEW_TYPE_TASKCHUTE } from "./types"
 import { openSettingsModal } from "./ui/modals/PathSettingsModal"
 import { bootstrapPlugin, prepareSettings } from "./app/bootstrap"
 import type { PluginContext } from "./app/context/PluginContext"
+import { setGoalTitlePrefix } from '@/features/goal/GoalConfig'
 
 export default class TaskChutePlusPlugin extends Plugin {
   settings!: TaskChuteSettings
@@ -35,7 +36,6 @@ export default class TaskChutePlusPlugin extends Plugin {
   dayStateService!: DayStatePersistenceService
   globalTimerInterval?: ReturnType<Window['setInterval']> | null
   private viewController!: TaskChuteViewController
-  private localeCoordinator?: LocaleCoordinatorHandle
   /** Reminder manager for notification scheduling (exposed for TaskChuteView) */
   reminderManager?: ReminderSystemManager
   /** AI task run manager (present only when enabled on desktop and licensed) */
@@ -56,8 +56,11 @@ export default class TaskChutePlusPlugin extends Plugin {
   readonly aiTaskManagersPendingDisposal =
     getSharedAiTaskManagersPendingDisposal(this.app)
 
-  // Simple logger/notification wrapper
-  _log(level: keyof Console | undefined, ...args: unknown[]): void {
+  // Simple logger/notification wrapper.
+  // `level` stays as wide as PluginLogFn declares it: only "warn" and "error"
+  // are acted on, nothing indexes console[level], and narrowing it here would
+  // make the plugin unassignable to the host interfaces that take `this`.
+  _log(level?: string, ...args: unknown[]): void {
     try {
       if (level === "warn") {
         console.warn(...args)
@@ -82,12 +85,14 @@ export default class TaskChutePlusPlugin extends Plugin {
   async onload(): Promise<void> {
     this.aiTaskLifecycleGeneration += 1
     this.aiTaskLifecycleActive = true
+    // Before anything decides whether AI tasks may run (LEV-391).
+    retirePreviousReleaseAiTaskRuntime(this.app)
 
     this.settings = await prepareSettings(this)
+    setGoalTitlePrefix(this.settings.goalTitlePrefix)
 
     const context: PluginContext = await bootstrapPlugin(this)
     this.viewController = context.viewController
-    this.localeCoordinator = context.localeCoordinator
     this.reminderManager = context.reminderManager
     registerAiTaskAppShutdownCleanup(this)
     const ambientScheduler = createAiTaskAmbientScheduler(
@@ -157,8 +162,6 @@ export default class TaskChutePlusPlugin extends Plugin {
       window.clearInterval(this.globalTimerInterval)
       this.globalTimerInterval = null
     }
-
-    this.localeCoordinator?.dispose()
 
     // Dispose reminder system
     this.reminderManager?.dispose()

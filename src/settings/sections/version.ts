@@ -1,17 +1,20 @@
-import { Notice } from "obsidian"
-import { t } from "../../i18n"
-import {
-  ProUnlockState,
-  isProSectionSupported,
-  isProSectionVisible,
-} from "../proUnlockState"
+import buildInfo from "taskchute:build-info"
+import { t } from "@/i18n"
 import type { SectionModule } from "../types"
 
+type BuildInfo = typeof buildInfo
+
 /**
- * The installed version, straight from manifest.json — and the hidden unlock
- * for the Pro section, which counts clicks on this row.
+ * "2.2.16 (614)": the version from manifest.json and the build number, so a
+ * copy installed through BRAT or synced from a dev build can be told apart from
+ * the latest one. Without a build number (built without git) only the version.
  */
-export function versionSection(unlock: ProUnlockState): SectionModule {
+export function formatVersion(version: string, info: BuildInfo): string {
+  return info.number > 0 ? `${version} (${info.number})` : version
+}
+
+/** The installed version and the build it came from. */
+export function versionSection(info: BuildInfo = buildInfo): SectionModule {
   return {
     items: (ctx) => [
       {
@@ -20,23 +23,7 @@ export function versionSection(unlock: ProUnlockState): SectionModule {
         items: [
           {
             name: t("settings.version.name", "Version"),
-            desc: ctx.plugin.manifest.version,
-            action: () => {
-              // Counting taps where the section can never be drawn would end in
-              // a notice announcing settings that are not there.
-              if (!isProSectionSupported()) return
-              if (isProSectionVisible(ctx, unlock)) return
-              if (!unlock.registerClick()) return
-              new Notice(
-                t(
-                  "settings.version.proUnlocked",
-                  "Pro settings are now visible.",
-                ),
-              )
-              // Only the Pro page's visibility predicate flipped; the
-              // definition tree is unchanged.
-              ctx.refreshDomState()
-            },
+            desc: formatVersion(ctx.plugin.manifest.version, info),
           },
         ],
       },

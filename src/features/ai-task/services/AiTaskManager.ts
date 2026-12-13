@@ -29,12 +29,18 @@
  */
 
 import type { TFile } from 'obsidian'
-import { stableTimeoutSource } from '../../../utils/stableTimer'
+import { stableTimeoutSource } from '@/utils/stableTimer'
+import { joinVaultPath } from '@/utils/vaultPath'
 import type { AiRunMode, AiRunRecord, AiStreamEvent, AiTaskHost } from '../types'
 import { readAiTaskConfig } from './AiTaskFrontmatterReader'
+import { getAiAgent } from '../agents'
+import type { AgentSessionHistory } from '../sessions/AgentSessionHistory'
+import type { AiModelCatalog } from '../models/AiModelCatalog'
 import { extractPromptSection, type PromptHeadingInfo } from './PromptExtractor'
 import { stripAnsiSequences } from './streams/AnsiStripper'
 import { capEventText } from './streams/StreamJsonParser'
+import { BROKER_PROTOCOL_VERSION } from './BrokerProof'
+import { AI_TASK_MANAGER_API_VERSION } from './AiTaskManagerApi'
 import type {
   AiDispatcher,
   AiGraceTimer,
@@ -49,15 +55,27 @@ import type {
   WorkspaceFileVersion,
 } from './WorkspaceFileService'
 import type { AiBinaryResolution } from './BinaryLocator'
-import type { RecipeContextSnapshot } from '../../recipe/services/RecipeDelegationContextBuilder'
-import { buildRecipeDelegationPrompt } from '../../recipe/services/RecipeDelegationContextBuilder'
+import type { RecipeContextSnapshot } from '@/features/recipe/services/RecipeDelegationContextBuilder'
+import { buildRecipeDelegationPrompt } from '@/features/recipe/services/RecipeDelegationContextBuilder'
+import { composeAiTaskInitialPromptWithContext } from './AiTaskInitialPrompt'
 import { assertAiRunLaunchSize } from './AiRunLaunchSizeGuard'
+import { resolveAiTaskRunArgs } from '../config/AiTaskArgsCodec'
+import { folderKey, resolveTaskFolder, type RunFolder } from './AiFolderConsent'
+import {
+  terminalConnectionLostNotice,
+  terminalFailureNotice,
+  terminalInputDroppedNotice,
+  terminalInterruptedNotice,
+} from './TerminalNotices'
 import {
   AI_RUN_SESSION_SAVE_IDLE_DELAY_MS,
   type AiRunSessionSnapshot,
   type AiRunSessionStateStore,
   wasActiveBeforeRestore,
 } from './AiRunSessionStateStore'
+import type { ShellForegroundProbe } from './terminal-title/ShellForegroundProbe'
+import { ShellForegroundMonitor } from './terminal-title/ShellForegroundMonitor'
+import { ShellTitleTracker } from './terminal-title/ShellTitleTracker'
 
 /** Events kept verbatim at the start of a run before elision kicks in */
 export const AI_RUN_EVENT_HEAD_LIMIT = 200
@@ -65,6 +83,8 @@ export const AI_RUN_EVENT_HEAD_LIMIT = 200
 export const AI_RUN_EVENT_TAIL_LIMIT = 2000
 /** Delay between dispose()'s SIGTERM sweep and the SIGKILL escalation */
 export const DISPOSE_FORCE_KILL_MS = 1500
+/** How long restartTerminals() waits past the force kill for terminals to end. */
+const RESTART_EXIT_LIMIT_MS = 5000
 /**
  * Ring-buffer cap (utf16 code units) for a terminal run's replay buffer.
  * Late subscribers (a re-rendered pane) get this much recent output replayed
@@ -156,6 +176,23 @@ export class AiPromptNotFoundError extends Error {
   }
 }
 
+/** The run's working folder (or its trust) is not approved on this device. */
+export class AiWorkingFolderNotAllowedError extends Error {
+  readonly taskPath: string
+  readonly taskName: string
+  readonly folder: string
+  readonly trust: boolean
+
+  constructor(prepared: Pick<PreparedAiRun, 'taskPath' | 'taskName'>, folder: string, trust: boolean) {
+    super(`${prepared.taskPath}: the working folder is not allowed on this device`)
+    this.name = 'AiWorkingFolderNotAllowedError'
+    this.taskPath = prepared.taskPath
+    this.taskName = prepared.taskName
+    this.folder = folder
+    this.trust = trust
+  }
+}
+
 export class AiRunNotFoundError extends Error {
   readonly runId: string
 
@@ -190,8 +227,8 @@ export class AiTerminalFollowUpError extends Error {
 
 /**
  * Thrown by startShellSession when plain shell sessions cannot run here:
- * terminal capabilities are absent, the platform has no PTY wrapper
- * (win32), or the deps expose no shell path.
+ * terminal capabilities are absent, the terminal hosts AI runs only
+ * (Windows ConPTY), or the deps expose no shell path.
  */
 export class AiShellUnavailableError extends Error {
   constructor() {
@@ -206,6 +243,10 @@ interface AiTaskFileCacheLike {
 }
 
 export interface AiTaskManagerDeps {
+  /** Past agent sessions on this device, for the session history (desktop only). */
+  sessionHistory?: AgentSessionHistory
+  /** The models each agent's CLI offers, for the model picker (desktop only). */
+  modelCatalog?: AiModelCatalog
   app: {
     vault: {
       cachedRead(file: TFile): Promise<string>
@@ -247,11 +288,17 @@ export interface AiTaskManagerDeps {
   }
   /**
    * Terminal-mode capabilities. When absent (or isSupported() is false,
-   * e.g. win32) every run is forced to headless mode.
+   * e.g. Windows without a working ConPTY) every run is forced to headless.
    */
   terminal?: {
     dispatcher: AiTerminalDispatcher
     isSupported(): boolean
+    /** Settles isSupported() (the Windows ConPTY probe). Never rejects. */
+    ensureSupported?(): Promise<void>
+    getUnavailableReason?(): string | undefined
+    /** False where plain shell sessions cannot run. Absent = true. */
+    shellSessionsSupported?: boolean
+    windowsPty?: { backend: 'conpty'; buildNumber?: number }
     /** Gateway helper: unique transcript path in the OS temp directory */
     makeTempFilePath(prefix: string): string
     /** Gateway helper: consume the transcript file at run end */
@@ -262,16 +309,52 @@ export interface AiTaskManagerDeps {
      * fakes keep working; without it shell sessions are unavailable.
      */
     getShellPath?(): string
+    /** Arguments for that shell. Absent = SHELL_SESSION_ARGS (an interactive login shell). */
+    getShellArgs?(): readonly string[]
+    /**
+     * What runs in the foreground of a live shell session (by transcript
+     * path), for its tab name. Absent where it cannot be told: the tab then
+     * keeps the latest title a program set.
+     */
+    probeShellForeground?: ShellForegroundProbe
   }
   /** Desktop-only cwd browser used by the pane's lazy Files tree. */
   workspaceFiles?: Pick<WorkspaceFileService, 'listDirectory' | 'readFile' | 'writeFile'>
   /** Effective run mode from settings; consulted when startRun gets none */
   getRunMode?(): AiRunMode
+  /**
+   * Whether this device approved the run's working folder (and its trust),
+   * asked right before every task run spawns (LEV-390). Absent = allowed.
+   */
+  isWorkingFolderAllowed?(run: RunFolder): boolean
   /** Device-local run workspace metadata + bounded terminal replay. */
   sessionState?: Pick<
     AiRunSessionStateStore,
     'load' | 'scheduleSave' | 'saveNow' | 'flush'
   >
+  /**
+   * The AI instructions of the task's project (LEV-419), or null when the
+   * task has no project or the project has none. `notePath` is vault-relative.
+   */
+  projectInstructionsProvider?: {
+    getInstructions(
+      taskFile: TFile,
+      frontmatter: Record<string, unknown> | undefined,
+    ): Promise<{ projectName: string; text: string; notePath: string } | null>
+  }
+  /**
+   * The goal path of the task (LEV-425): its effective goal and the goals
+   * above it, top-down. Null when goals are off or the task has no goal.
+   * Note paths are vault-relative.
+   */
+  goalPathProvider?: {
+    getGoalPath(
+      taskFile: TFile,
+      frontmatter: Record<string, unknown> | undefined,
+    ): Promise<{
+      entries: Array<{ name: string; purpose: string; successLine: string; notePath: string }>
+    } | null>
+  }
   /** Optional Recipe v2 preflight. Disabled/missing recipes return null. */
   recipeContextProvider?: {
     getSnapshot(
@@ -315,6 +398,11 @@ export type AiTerminalSnapshotProvider = (
 export interface AiRunStartOptions {
   /** Overrides the settings-provided run mode for this run */
   mode?: AiRunMode
+  /**
+   * Whether a note asking for skip-permissions gets it (this device allowed
+   * it, LEV-386). Otherwise, and by default, the run uses auto mode.
+   */
+  allowSkipPermissions?: boolean
   /** Task instance the run was started from (row chip scoping) */
   instanceId?: string
   /** PTY size derived from the pane; defaults apply when omitted */
@@ -322,7 +410,10 @@ export interface AiRunStartOptions {
   cols?: number
 }
 
-export type AiPreparedRunStartOptions = Omit<AiRunStartOptions, 'mode'>
+export type AiPreparedRunStartOptions = Omit<
+  AiRunStartOptions,
+  'mode' | 'allowSkipPermissions'
+>
 
 /**
  * Fully validated, immutable input produced before TaskChute changes a task
@@ -336,11 +427,26 @@ export interface PreparedAiRun {
   readonly prompt: string
   readonly cwd?: string
   readonly extraArgs: readonly string[]
+  /** Note arguments the task modal cannot write, left out (LEV-386). */
+  readonly ignoredArgs?: readonly string[]
+  /** The note asked for skip-permissions; the run uses auto mode. */
+  readonly skipPermissionsDowngraded?: boolean
+  /** The run trusts the working folder's own settings (LEV-390). */
+  readonly trustFolder?: boolean
+  /** The working folder is the vault itself (LEV-390). */
+  readonly cwdIsVault?: boolean
   readonly binaryPath: string
   readonly binaryArgsPrefix?: readonly string[]
   readonly binaryEnvPatch?: Readonly<Record<string, string | undefined>>
   readonly terminalCommand?: AiTaskHost
   readonly recipeSnapshot: RecipeContextSnapshot | null
+  /** What the first prompt carried besides the task request (LEV-425). */
+  readonly promptContext?: {
+    readonly goalNotes: readonly string[]
+    readonly instructionsNote?: string
+    readonly chars: number
+    readonly truncated: boolean
+  }
 }
 
 /**
@@ -357,6 +463,43 @@ export interface AiTaskStartReservation {
   readonly reservationId: symbol
 }
 
+/** A past agent session to resume (see resumeAgentSession). */
+export interface AiSessionResumeOptions {
+  host: AiTaskHost
+  sessionId: string
+  /** The folder the session ran in; it resumes there. */
+  cwd: string
+  /** The tab's name. */
+  name: string
+  cols?: number
+  rows?: number
+  /**
+   * Top-level AI run whose tab set the session joins, as a + terminal does
+   * (AiShellSessionOptions.parentRunId). Dropped when that run is gone by
+   * the time the session starts.
+   */
+  parentRunId?: string
+}
+
+/**
+ * A new agent session that belongs to no task (see startAgentSession): the
+ * CLI starts in a terminal with a first prompt, like a task run, but with no
+ * task note, log or timer. The goal tree's AI sessions are these.
+ */
+export interface AiAgentSessionOptions {
+  host: AiTaskHost
+  /** The folder the agent runs in. */
+  cwd: string
+  /** The tab's name. */
+  name: string
+  /** The first message; empty opens the CLI's prompt. */
+  prompt: string
+  /** Arguments before the prompt, e.g. ['--permission-mode', 'manual']. */
+  extraArgs?: readonly string[]
+  cols?: number
+  rows?: number
+}
+
 export interface AiShellSessionOptions {
   /** PTY size derived from the pane panel; defaults apply when omitted */
   cols?: number
@@ -371,6 +514,8 @@ export interface AiShellSessionOptions {
 
 interface InternalRun {
   record: AiRunRecord
+  /** The shell a + / split session runs (its own title is not a program's). */
+  shellPath?: string
   handle: AiRunProcessHandle | null
   /** Set alongside handle for terminal runs; carries the write() capability */
   terminalHandle: TerminalRunHandle | null
@@ -473,25 +618,14 @@ function createDefaultTimer(): AiGraceTimer {
   return stableTimeoutSource
 }
 
-function isAbsolutePathLike(path: string): boolean {
-  if (path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path)) return true
-
-  // A Windows UNC path is absolute only after both the server and share
-  // components are present. Keeping incomplete UNC, device namespaces, dot
-  // segments, and drive-relative forms out of this branch prevents them from
-  // bypassing vault-relative handling.
-  const unc = /^\\\\([^\\/:*?"<>|]+)[\\/]([^\\/:*?"<>|]+)(?:[\\/]|$)/.exec(path)
-  if (unc === null) return false
-  return unc[1] !== '.' && unc[1] !== '..' && unc[2] !== '.' && unc[2] !== '..'
+/** Drop what a shell session's tab said about the program running in it. */
+function clearShellTerminalName(record: AiRunRecord, titles: ShellTitleTracker): void {
+  titles.forget(record.id)
+  delete record.terminalTitle
+  delete record.terminalLabel
 }
 
-function joinCwd(basePath: string, relative: string): string {
-  const base = basePath.replace(/[\\/]+$/, '')
-  const rest = relative.replace(/^\.\//, '')
-  return `${base}/${rest}`
-}
-
-function normalizeBinaryResolution(resolution: AiBinaryResolution): {
+export function normalizeBinaryResolution(resolution: AiBinaryResolution): {
   binaryPath: string
   binaryArgsPrefix?: string[]
   binaryEnvPatch?: Readonly<Record<string, string | undefined>>
@@ -558,6 +692,13 @@ function isStoppingRun(record: AiRunRecord): boolean {
 }
 
 export class AiTaskManager {
+  /**
+   * Read by the runtime lease on plugin hot reload. A retained manager from a
+   * bundle that does not speak this protocol is not adopted (LEV-391).
+   */
+  readonly terminalBrokerProtocol = BROKER_PROTOCOL_VERSION
+  /** See AiTaskManagerApi: an older one is not adopted across an update. */
+  readonly runtimeApiVersion = AI_TASK_MANAGER_API_VERSION
   private readonly runs = new Map<string, InternalRun>()
   private readonly pendingStarts = new Set<string>()
   private readonly preparedStartReservations =
@@ -569,6 +710,8 @@ export class AiTaskManager {
    * spawns, so the stop is never silently lost.
    */
   private readonly stopRequestedDuringStart = new Set<string>()
+  /** Task paths whose next start talks the task through first, with how many requests hold each (requestBrainstormStart). */
+  private readonly brainstormStarts = new Map<string, number>()
   /** Cross-view lock for orphaned TaskChute timer repair. */
   private readonly orphanedTaskStateReconciliationClaims = new Set<string>()
   /** Prevent a fresh process start from racing an orphan repair write. */
@@ -608,9 +751,26 @@ export class AiTaskManager {
   /** Shares one explicit retry across concurrent quit/settings callers. */
   private disposeShutdownRetry: Promise<void> | null = null
   private runSequence = 0
+  /** Tab names of shell sessions: their programs' titles and foregrounds. */
+  private readonly shellTitles = new ShellTitleTracker(() => Date.now())
+  private readonly shellForeground: ShellForegroundMonitor
 
   constructor(private deps: AiTaskManagerDeps) {
     this.timer = deps.timer ?? createDefaultTimer()
+    this.shellForeground = new ShellForegroundMonitor({
+      getProbe: () => this.deps.terminal?.probeShellForeground,
+      timer: this.timer,
+      now: () => Date.now(),
+      onSample: (runId, sample, probeStartedAt) => {
+        const internal = this.runs.get(runId)
+        if (!internal || internal.exited) return
+        // sample is null when the foreground could not be told this time.
+        if (this.shellTitles.handleSample(internal.record, sample, probeStartedAt)) {
+          this.notifyChange(internal.record)
+        }
+      },
+      log: (level, ...args) => this.deps.log?.(level, ...args),
+    })
     this.restoreSessionState()
   }
 
@@ -653,7 +813,8 @@ export class AiTaskManager {
    * `options.mode` (or the settings accessor) picks between an interactive
    * terminal (PTY) session and the headless stream-json pipeline; terminal
    * mode degrades to the conversation/headless pipeline where no PTY wrapper
-   * exists (currently win32); follow-up input remains available there.
+   * can run (e.g. a failed Windows ConPTY probe); follow-up input remains
+   * available there.
    * A missing or empty '## Prompt' section only rejects for headless runs —
    * a terminal session simply opens the CLI as a plain REPL (the user types
    * the prompt into the terminal).
@@ -664,7 +825,11 @@ export class AiTaskManager {
     this.assertCanStart(taskPath)
     this.pendingStarts.add(taskPath)
     try {
-      const prepared = await this.prepareRunCore(file, options?.mode)
+      const prepared = await this.prepareRunCore(
+        file,
+        options?.mode,
+        options?.allowSkipPermissions === true,
+      )
       return this.startPreparedRunCore(prepared, options)
     } finally {
       this.pendingStarts.delete(taskPath)
@@ -677,10 +842,34 @@ export class AiTaskManager {
    * caller mutates TaskChute timer state. This method has no process or vault
    * write side effects.
    */
-  async prepareRun(file: TFile, options?: Pick<AiRunStartOptions, 'mode'>): Promise<PreparedAiRun> {
+  async prepareRun(
+    file: TFile,
+    options?: Pick<AiRunStartOptions, 'mode' | 'allowSkipPermissions'>,
+  ): Promise<PreparedAiRun> {
     this.throwIfDisposed()
     this.assertCanStart(file.path)
-    return this.prepareRunCore(file, options?.mode)
+    return this.prepareRunCore(
+      file,
+      options?.mode,
+      options?.allowSkipPermissions === true,
+    )
+  }
+
+  /**
+   * Runs of this task prepared until the returned function is called open
+   * with the brainstorm request (buildBrainstormBlock). The caller calls it
+   * once its start has settled, whether or not the task started.
+   */
+  requestBrainstormStart(taskPath: string): () => void {
+    this.brainstormStarts.set(taskPath, (this.brainstormStarts.get(taskPath) ?? 0) + 1)
+    let ended = false
+    return () => {
+      if (ended) return
+      ended = true
+      const left = (this.brainstormStarts.get(taskPath) ?? 1) - 1
+      if (left > 0) this.brainstormStarts.set(taskPath, left)
+      else this.brainstormStarts.delete(taskPath)
+    }
   }
 
   /**
@@ -764,16 +953,29 @@ export class AiTaskManager {
     }
   }
 
+  /** `relative` under the vault folder, in the vault path's own separators. */
+  private toAbsoluteVaultPath(relative: string): string | undefined {
+    const base = this.getVaultBasePath()
+    return base ? joinVaultPath(base, relative) : undefined
+  }
+
   private async prepareRunCore(
     file: TFile,
     requestedMode?: AiRunMode,
+    allowSkipPermissions = false,
   ): Promise<PreparedAiRun> {
     const taskPath = file.path
     const cache = this.deps.app.metadataCache.getFileCache(file) ?? undefined
     const config = readAiTaskConfig(cache?.frontmatter)
     if (!config) throw new AiTaskNotConfiguredError(taskPath)
+    // The note only asks; see resolveAiTaskRunArgs (LEV-386).
+    const runArgs = resolveAiTaskRunArgs(config.host, config.args, {
+      allowSkipPermissions,
+    })
 
     const content = await this.deps.app.vault.cachedRead(file)
+    this.throwIfDisposed()
+    await this.ensureTerminalSupportSettled(requestedMode)
     this.throwIfDisposed()
     const mode = this.resolveRunMode(requestedMode)
     const extractedPrompt = extractPromptSection(content, cache?.headings)
@@ -781,15 +983,62 @@ export class AiTaskManager {
       ? await this.deps.recipeContextProvider.getSnapshot(cache?.frontmatter)
       : null
     this.throwIfDisposed()
-    if (extractedPrompt === null && mode !== 'terminal' && recipeSnapshot === null) {
+    const brainstorm = this.brainstormStarts.has(taskPath)
+    // A brainstorm has a request of its own, so it needs no Prompt section.
+    if (extractedPrompt === null && mode !== 'terminal' && recipeSnapshot === null && !brainstorm) {
       throw new AiPromptNotFoundError(taskPath)
     }
-    const prompt = buildRecipeDelegationPrompt(
-      extractedPrompt ?? '',
-      recipeSnapshot,
-    )
+    const projectInstructions = this.deps.projectInstructionsProvider
+      ? await this.deps.projectInstructionsProvider.getInstructions(
+          file,
+          cache?.frontmatter,
+        )
+      : null
+    this.throwIfDisposed()
+    const goalPath = this.deps.goalPathProvider
+      ? await this.deps.goalPathProvider.getGoalPath(file, cache?.frontmatter)
+      : null
+    this.throwIfDisposed()
+    const ownGoal = goalPath?.entries[goalPath.entries.length - 1] ?? null
+    const { prompt, context } = composeAiTaskInitialPromptWithContext({
+      goalPath: goalPath?.entries.map((entry) => ({
+        ...entry,
+        notePath: this.toAbsoluteVaultPath(entry.notePath),
+      })) ?? null,
+      // With a recipe, the contract's objective asks for the report (LEV-430).
+      askForProgress: recipeSnapshot === null,
+      projectInstructions: projectInstructions
+        ? {
+            ...projectInstructions,
+            notePath: this.toAbsoluteVaultPath(projectInstructions.notePath),
+          }
+        : null,
+      taskPrompt: buildRecipeDelegationPrompt(
+        extractedPrompt ?? '',
+        recipeSnapshot,
+        ownGoal
+          ? {
+              name: ownGoal.name,
+              purpose: ownGoal.purpose,
+              successLine: ownGoal.successLine,
+              note: this.toAbsoluteVaultPath(ownGoal.notePath),
+            }
+          : null,
+      ),
+      brainstorm,
+    })
+    const promptContext =
+      context.chars > 0
+        ? Object.freeze({
+            goalNotes: Object.freeze(goalPath?.entries.map((entry) => entry.notePath) ?? []),
+            ...(projectInstructions ? { instructionsNote: projectInstructions.notePath } : {}),
+            chars: context.chars,
+            truncated: context.truncated,
+          })
+        : undefined
 
     const cwd = this.resolveCwd(config.cwd)
+    const vaultPath = this.getVaultBasePath()
     const binaryResolution = await this.deps.binaryLocator.resolve(config.host)
     const {
       binaryPath,
@@ -801,7 +1050,7 @@ export class AiTaskManager {
     assertAiRunLaunchSize({
       binaryPath,
       binaryArgsPrefix,
-      extraArgs: config.args,
+      extraArgs: runArgs.args,
       prompt,
     })
 
@@ -812,7 +1061,14 @@ export class AiTaskManager {
       mode,
       prompt,
       cwd,
-      extraArgs: Object.freeze([...config.args]),
+      extraArgs: Object.freeze([...runArgs.args]),
+      ignoredArgs: Object.freeze([...runArgs.ignoredArgs]),
+      skipPermissionsDowngraded: runArgs.skipPermissionsDowngraded,
+      trustFolder: runArgs.trustFolder,
+      cwdIsVault:
+        cwd !== undefined &&
+        vaultPath !== undefined &&
+        folderKey(cwd) === folderKey(vaultPath),
       binaryPath,
       binaryArgsPrefix: binaryArgsPrefix
         ? Object.freeze([...binaryArgsPrefix])
@@ -823,6 +1079,7 @@ export class AiTaskManager {
           : Object.freeze({ ...binaryEnvPatch }),
       terminalCommand,
       recipeSnapshot,
+      ...(promptContext ? { promptContext } : {}),
     })
   }
 
@@ -831,6 +1088,7 @@ export class AiTaskManager {
     options?: AiPreparedRunStartOptions,
   ): AiRunRecord {
     this.throwIfDisposed()
+    this.assertWorkingFolderAllowed(prepared)
     const {
       taskPath,
       taskName,
@@ -863,6 +1121,16 @@ export class AiTaskManager {
             recipePath: recipeSnapshot.recipePath,
             recipeVersion: recipeSnapshot.recipeVersion,
             recipeContentHash: recipeSnapshot.recipeContentHash,
+          }
+        : {}),
+      ...(prepared.promptContext
+        ? {
+            promptGoalNotes: [...prepared.promptContext.goalNotes],
+            ...(prepared.promptContext.instructionsNote
+              ? { promptInstructionsNote: prepared.promptContext.instructionsNote }
+              : {}),
+            promptContextChars: prepared.promptContext.chars,
+            promptContextTruncated: prepared.promptContext.truncated,
           }
         : {}),
     }
@@ -898,15 +1166,16 @@ export class AiTaskManager {
         const terminalHandle = terminal.dispatcher.start(
           {
             sessionId: record.id,
+            mayReplaceBroker: () => this.isOnlyLiveTerminal(internal),
             binaryPath,
             binaryArgsPrefix: binaryArgsPrefix ? [...binaryArgsPrefix] : undefined,
             ...(binaryEnvPatch === undefined
               ? {}
               : { envPatch: binaryEnvPatch }),
             ...(terminalCommand === host
-              ? { terminalCommand }
+              ? { terminalCommand: getAiAgent(host).command }
               : {}),
-            terminalFallbackCommand: host,
+            terminalFallbackCommand: getAiAgent(host).command,
             prompt,
             cwd,
             extraArgs,
@@ -926,6 +1195,10 @@ export class AiTaskManager {
                 undefined,
                 transcriptPath,
               ),
+            onConnectionLost: () =>
+              this.setTerminalNotice(internal, terminalConnectionLostNotice()),
+            onInputDropped: () =>
+              this.setTerminalNotice(internal, terminalInputDroppedNotice()),
           },
         )
         record.terminalSessionId = terminalHandle.sessionId
@@ -1126,6 +1399,27 @@ export class AiTaskManager {
     }
   }
 
+  /** Whether startShellSession can run here (drives the pane's split and +). */
+  supportsShellSessions(): boolean {
+    const terminal = this.deps.terminal
+    return (
+      terminal !== undefined &&
+      terminal.shellSessionsSupported !== false &&
+      terminal.isSupported() &&
+      typeof terminal.getShellPath === 'function'
+    )
+  }
+
+  getTerminalWindowsPty(): { backend: 'conpty'; buildNumber?: number } | undefined {
+    return this.deps.terminal?.windowsPty
+  }
+
+  getTerminalUnavailableReason(): string | undefined {
+    const terminal = this.deps.terminal
+    if (!terminal || terminal.isSupported()) return undefined
+    return terminal.getUnavailableReason?.()
+  }
+
   /**
    * Start a plain login-shell terminal session (host 'shell'). Synchronous
    * by design — no note read and no binary resolution happen — so the split
@@ -1138,8 +1432,8 @@ export class AiTaskManager {
     this.throwIfDisposed()
     const terminal = this.deps.terminal
     if (
+      !this.supportsShellSessions() ||
       !terminal ||
-      !terminal.isSupported() ||
       typeof terminal.getShellPath !== 'function'
     ) {
       throw new AiShellUnavailableError()
@@ -1169,6 +1463,7 @@ export class AiTaskManager {
 
     const internal: InternalRun = {
       record,
+      shellPath,
       handle: null,
       terminalHandle: null,
       exited: false,
@@ -1192,10 +1487,11 @@ export class AiTaskManager {
       const terminalHandle = terminal.dispatcher.start(
         {
           sessionId: record.id,
+          mayReplaceBroker: () => this.isOnlyLiveTerminal(internal),
           binaryPath: shellPath,
           prompt: '',
           cwd: internal.cwd,
-          extraArgs: [...SHELL_SESSION_ARGS],
+          extraArgs: [...(terminal.getShellArgs?.() ?? SHELL_SESSION_ARGS)],
           rows: record.rows ?? DEFAULT_TERMINAL_ROWS,
           cols: record.cols ?? DEFAULT_TERMINAL_COLS,
           transcriptPath: record.transcriptPath ?? '',
@@ -1211,6 +1507,10 @@ export class AiTaskManager {
               undefined,
               transcriptPath,
             ),
+          onConnectionLost: () =>
+            this.setTerminalNotice(internal, terminalConnectionLostNotice()),
+          onInputDropped: () =>
+            this.setTerminalNotice(internal, terminalInputDroppedNotice()),
         },
       )
       record.terminalSessionId = terminalHandle.sessionId
@@ -1224,6 +1524,178 @@ export class AiTaskManager {
       this.notifyChange(record)
       // The lifecycle contract still ends with 'persisted' (transcript
       // cleanup only — shell sessions never write a note).
+      this.queueExitPersist(internal)
+      throw error
+    }
+
+    if (!internal.exited && record.status === 'starting') {
+      record.pid = internal.handle.pid
+      record.status = 'running'
+      this.notifyChange(record)
+    }
+    return record
+  }
+
+  /** The session history, and the folder whose sessions it lists (the vault's). */
+  getModelCatalog(): AiModelCatalog | undefined {
+    return this.deps.modelCatalog
+  }
+
+  getSessionHistory(): { history: AgentSessionHistory; folder: string } | undefined {
+    const folder = this.getVaultBasePath()
+    if (!this.deps.sessionHistory || folder === undefined) return undefined
+    return { history: this.deps.sessionHistory, folder }
+  }
+
+  /** Whether a past agent session can be resumed here: it always opens in a terminal. */
+  supportsSessionResume(): boolean {
+    return this.deps.terminal !== undefined && this.deps.terminal.isSupported()
+  }
+
+  /** Waits for the Windows ConPTY probe, so supportsSessionResume() gives its real answer. */
+  async settleSessionResumeSupport(): Promise<void> {
+    await this.ensureTerminalSupportSettled('terminal')
+  }
+
+  /** Waits for the Windows ConPTY probe, so supportsShellSessions() gives its real answer. */
+  async settleShellSessionSupport(): Promise<void> {
+    await this.ensureTerminalSupportSettled('terminal')
+  }
+
+  /**
+   * Resume a past agent session (from the session history) in a new terminal
+   * tab, in the folder it ran in. Like a shell session, the run belongs to no
+   * task: no log note, no task state. Like a + terminal, it joins the tab set
+   * of `parentRunId`, when given. The CLI is run with its own resume
+   * arguments (`claude --resume <id>` and the like), so the conversation
+   * continues where it left off. The caller checks the session still exists
+   * first: a CLI asked for a missing id may not fail (see AgentSessionHistory).
+   */
+  async resumeAgentSession(options: AiSessionResumeOptions): Promise<AiRunRecord> {
+    this.throwIfDisposed()
+    const terminal = this.deps.terminal
+    const resumeArgs = getAiAgent(options.host).sessions?.resumeArgs(options.sessionId)
+    await this.ensureTerminalSupportSettled('terminal')
+    if (!terminal || !this.supportsSessionResume() || !resumeArgs) {
+      throw new AiShellUnavailableError()
+    }
+    return this.launchAgentSession(options, [...resumeArgs], '')
+  }
+
+  /**
+   * Start a new agent session with a first prompt, in a terminal tab of its
+   * own. Like a resumed session it belongs to no task: no log note, no task
+   * state, no timer.
+   */
+  async startAgentSession(options: AiAgentSessionOptions): Promise<AiRunRecord> {
+    this.throwIfDisposed()
+    await this.ensureTerminalSupportSettled('terminal')
+    if (!this.deps.terminal || !this.supportsSessionResume()) {
+      throw new AiShellUnavailableError()
+    }
+    return this.launchAgentSession(options, [...(options.extraArgs ?? [])], options.prompt)
+  }
+
+  /** Starts the agent CLI for a session tied to no task (resumed or new). */
+  private async launchAgentSession(
+    options: { host: AiTaskHost; cwd: string; name: string; cols?: number; rows?: number; parentRunId?: string },
+    extraArgs: string[],
+    prompt: string,
+  ): Promise<AiRunRecord> {
+    const terminal = this.deps.terminal
+    if (!terminal) throw new AiShellUnavailableError()
+    const resolution = await this.deps.binaryLocator.resolve(options.host)
+    const { binaryPath, binaryArgsPrefix, binaryEnvPatch, terminalCommand } =
+      normalizeBinaryResolution(resolution)
+    this.throwIfDisposed()
+    assertAiRunLaunchSize({ binaryPath, binaryArgsPrefix, extraArgs, prompt })
+
+    // The run to join may have closed while the binary was resolved; a
+    // session that joined it would sit in a tab set nobody can show.
+    const parentRunId =
+      options.parentRunId !== undefined && this.runs.has(options.parentRunId)
+        ? options.parentRunId
+        : undefined
+
+    this.runSequence += 1
+    const record: AiRunRecord = {
+      id: `ai-run-${Date.now()}-${this.runSequence}`,
+      taskPath: '',
+      taskName: options.name,
+      cwd: options.cwd,
+      ...(parentRunId === undefined ? {} : { parentRunId }),
+      host: 'shell',
+      status: 'starting',
+      mode: 'terminal',
+      startedAt: Date.now(),
+      events: [],
+    }
+    record.transcriptPath = terminal.makeTempFilePath(`taskchute-${record.id}`)
+    record.rows = options.rows ?? DEFAULT_TERMINAL_ROWS
+    record.cols = options.cols ?? DEFAULT_TERMINAL_COLS
+
+    const internal: InternalRun = {
+      record,
+      handle: null,
+      terminalHandle: null,
+      exited: false,
+      terminalData: { chunks: [], totalLength: 0 },
+      terminalListeners: new Set(),
+      cwd: record.cwd,
+      extraArgs: [...extraArgs],
+      continuation: null,
+      persistQueue: Promise.resolve(),
+      consumedTranscriptPaths: new Set(),
+      exitPersisted: false,
+      needsTaskStateReconciliation: false,
+      taskStateReconciliationClaimed: false,
+      taskStateReconciliationOperation: null,
+    }
+    this.runs.set(record.id, internal)
+    this.persistSessionStateNow()
+    this.notifyChange(record)
+
+    try {
+      const command = getAiAgent(options.host).command
+      const terminalHandle = terminal.dispatcher.start(
+        {
+          sessionId: record.id,
+          mayReplaceBroker: () => this.isOnlyLiveTerminal(internal),
+          binaryPath,
+          binaryArgsPrefix: binaryArgsPrefix ? [...binaryArgsPrefix] : undefined,
+          ...(binaryEnvPatch === undefined ? {} : { envPatch: binaryEnvPatch }),
+          ...(terminalCommand === options.host ? { terminalCommand: command } : {}),
+          terminalFallbackCommand: command,
+          prompt,
+          cwd: options.cwd,
+          extraArgs: [...extraArgs],
+          launchInShell: true,
+          rows: record.rows,
+          cols: record.cols,
+          transcriptPath: record.transcriptPath,
+        },
+        {
+          onData: (chunk) => this.handleTerminalData(internal, chunk),
+          onExit: (outcome) => this.handleExit(internal, outcome),
+          onAttached: (pid, transcriptPath) =>
+            this.handleTerminalAttached(internal, pid, transcriptPath),
+          onUnavailable: (transcriptPath) =>
+            this.markTerminalUnavailable(internal, undefined, transcriptPath),
+          onConnectionLost: () =>
+            this.setTerminalNotice(internal, terminalConnectionLostNotice()),
+          onInputDropped: () =>
+            this.setTerminalNotice(internal, terminalInputDroppedNotice()),
+        },
+      )
+      record.terminalSessionId = terminalHandle.sessionId
+      internal.terminalHandle = terminalHandle
+      internal.handle = terminalHandle
+    } catch (error) {
+      internal.exited = true
+      record.status = 'failed'
+      record.endedAt = Date.now()
+      record.errorMessage = error instanceof Error ? error.message : String(error)
+      this.notifyChange(record)
       this.queueExitPersist(internal)
       throw error
     }
@@ -1380,6 +1852,93 @@ export class AiTaskManager {
 
   getRun(runId: string): AiRunRecord | undefined {
     return this.runs.get(runId)?.record
+  }
+
+  /** Whether terminals run in a broker that restartTerminals() can replace (LEV-405). */
+  canRestartTerminals(): boolean {
+    return (
+      !this.disposed &&
+      typeof this.deps.terminal?.dispatcher.replaceBroker === 'function'
+    )
+  }
+
+  /** Terminals a restartTerminals() would end. */
+  countLiveTerminals(): number {
+    return this.liveTerminalRuns().length
+  }
+
+  /** AI tasks among them; the restart flow stops their timers first. */
+  countLiveTerminalTasks(): number {
+    return this.liveTerminalRuns().filter((internal) => internal.record.host !== 'shell').length
+  }
+
+  /**
+   * End every terminal and have the next one start on a new broker
+   * (LEV-405). The broker outlives reloads and plugin updates, so this is the
+   * way out when it can no longer start terminals: a Node.js upgrade removed
+   * the binary it runs on, or it runs an older release's code.
+   */
+  async restartTerminals(): Promise<void> {
+    const dispatcher = this.deps.terminal?.dispatcher
+    if (this.disposed || typeof dispatcher?.replaceBroker !== 'function') {
+      throw new Error('Terminals cannot be restarted here')
+    }
+    const targets = this.liveTerminalRuns()
+    for (const internal of targets) this.stopRun(internal.record.id)
+    await this.waitForRunsToExit(targets)
+    await dispatcher.replaceBroker()
+  }
+
+  /**
+   * Whether a new broker would end no terminal but this one (LEV-405). This
+   * manager outlives a plugin hot reload, so it knows the terminals still on
+   * the previous broker client too.
+   */
+  private isOnlyLiveTerminal(internal: InternalRun): boolean {
+    return this.liveTerminalRuns().every((other) => other === internal)
+  }
+
+  private liveTerminalRuns(): InternalRun[] {
+    return Array.from(this.runs.values()).filter(
+      (internal) => internal.record.mode === 'terminal' && !internal.exited,
+    )
+  }
+
+  /**
+   * Wait for runs asked to stop. Ones still running after the grace period
+   * are force-killed; past a further limit this gives up and lets the caller
+   * find out (replaceBroker refuses while sessions remain).
+   */
+  private waitForRunsToExit(targets: InternalRun[]): Promise<void> {
+    if (targets.every((internal) => internal.exited)) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      let settled = false
+      const timers: number[] = []
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        for (const timer of timers) this.timer.clearTimeout(timer)
+        this.listeners.delete(onChange)
+        resolve()
+      }
+      const onChange: AiRunChangeListener = () => {
+        if (targets.every((internal) => internal.exited)) finish()
+      }
+      this.listeners.add(onChange)
+      timers.push(
+        this.timer.setTimeout(() => {
+          for (const internal of targets) {
+            if (internal.exited) continue
+            try {
+              internal.handle?.forceKill?.()
+            } catch (error) {
+              this.deps.log?.('warn', '[AiTaskManager] Force kill for a terminal restart failed', error)
+            }
+          }
+        }, DISPOSE_FORCE_KILL_MS),
+        this.timer.setTimeout(finish, DISPOSE_FORCE_KILL_MS + RESTART_EXIT_LIMIT_MS),
+      )
+    })
   }
 
   /**
@@ -1550,14 +2109,41 @@ export class AiTaskManager {
    * become collectable. Active (not yet exited) runs are never released;
    * unknown ids are a no-op. The pending persist chain is unaffected — it
    * captured its InternalRun reference when the exit was queued.
+   *
+   * A run with terminals still open beside it (their parentRunId) is kept,
+   * marked viewClosed, as the row those terminals are shown from; releasing
+   * the last of them releases it too.
    */
   releaseRun(runId: string): void {
     const internal = this.runs.get(runId)
     if (!internal) return
     if (!internal.exited || ACTIVE_STATUSES.has(internal.record.status)) return
+    if (this.hasChildRuns(runId)) {
+      if (internal.record.viewClosed) return
+      internal.record.viewClosed = true
+      this.persistSessionStateNow()
+      return
+    }
     internal.terminalListeners.clear()
     this.runs.delete(runId)
+    this.shellForeground.untrack(runId)
+    this.shellTitles.forget(runId)
     this.persistSessionStateNow()
+    const parentRunId = internal.record.parentRunId
+    if (
+      parentRunId !== undefined &&
+      this.runs.get(parentRunId)?.record.viewClosed === true
+    ) {
+      this.releaseRun(parentRunId)
+    }
+  }
+
+  /** Whether any run was opened beside `runId` (+, split, or resumed). */
+  private hasChildRuns(runId: string): boolean {
+    for (const internal of this.runs.values()) {
+      if (internal.record.parentRunId === runId) return true
+    }
+    return false
   }
 
   /**
@@ -2064,6 +2650,8 @@ export class AiTaskManager {
     this.disposed = true
     this.preparedStartReservations.clear()
     this.stopRequestedDuringStart.clear()
+    this.shellForeground.dispose()
+    this.shellTitles.clear()
 
     // Persist the pre-stop statuses first. Exit callbacks may race the
     // SIGTERM sweep below, but once disposed they must not overwrite these
@@ -2244,6 +2832,7 @@ export class AiTaskManager {
     // idle tier; status-driven saves keep the prompt default, and saveNow on
     // renderer reload still captures this buffer synchronously either way.
     this.scheduleSessionStatePersist(AI_RUN_SESSION_SAVE_IDLE_DELAY_MS)
+    this.trackShellTitle(internal, chunk)
 
     for (const listener of Array.from(internal.terminalListeners)) {
       try {
@@ -2252,6 +2841,51 @@ export class AiTaskManager {
         this.deps.log?.('warn', '[AiTaskManager] Terminal data listener failed', error)
       }
     }
+  }
+
+  /** Feed a shell session's output to its title parser; relabel the tab on change. */
+  private trackShellTitle(internal: InternalRun, chunk: string): void {
+    const record = internal.record
+    if (record.host !== 'shell' || internal.exited) return
+    const probeAvailable = typeof this.deps.terminal?.probeShellForeground === 'function'
+    const { changed, pollSoon } = this.shellTitles.handleOutput(
+      record,
+      chunk,
+      probeAvailable,
+      internal.shellPath,
+    )
+    // A program with a new name is often one that just started. Spinner
+    // frames that clean to the same title do not ask again.
+    if (pollSoon) this.shellForeground.pollSoon()
+    if (changed) this.notifyChange(record)
+  }
+
+  /**
+   * Watch a shell session's foreground from the moment its transcript path is
+   * known until it stops being active; every status change passes through
+   * notifyChange, so this is the one place that starts and stops it.
+   */
+  private syncShellForegroundTracking(record: AiRunRecord): void {
+    if (record.host !== 'shell') return
+    const internal = this.runs.get(record.id)
+    const active =
+      internal !== undefined &&
+      internal.record === record &&
+      !internal.exited &&
+      ACTIVE_STATUSES.has(record.status)
+    const watchable =
+      active &&
+      record.mode === 'terminal' &&
+      typeof record.transcriptPath === 'string' &&
+      record.transcriptPath.length > 0 &&
+      typeof this.deps.terminal?.probeShellForeground === 'function'
+    if (watchable) {
+      this.shellForeground.track(record.id, record.transcriptPath as string)
+      return
+    }
+    this.shellForeground.untrack(record.id)
+    // An ended session runs nothing: its tab goes back to its own name.
+    if (!active) clearShellTerminalName(record, this.shellTitles)
   }
 
   private handleEvent(internal: InternalRun, event: AiStreamEvent): void {
@@ -2322,6 +2956,14 @@ export class AiTaskManager {
     internal.exitPersisted = false
 
     const record = internal.record
+    // Every exit replaces the notice: a lost connection or dropped input
+    // belongs to the live session, not to a run that then ended normally.
+    // A failure of the terminal machinery itself says why, so the failed tab
+    // does not just show an empty screen.
+    record.terminalNotice =
+      outcome.terminalFailure !== undefined && record.mode === 'terminal'
+        ? terminalFailureNotice(outcome.terminalFailure, outcome.errorMessage)
+        : undefined
     record.status = outcome.status
     record.endedAt = Date.now()
     record.exitCode = outcome.exitCode
@@ -2330,6 +2972,22 @@ export class AiTaskManager {
     }
     this.notifyChange(record)
     this.queueExitPersist(internal)
+  }
+
+  /**
+   * Tell the user something about a live terminal's machinery. It goes on
+   * the record for the pane to show; the broker client already limits how
+   * often each kind can fire.
+   */
+  private setTerminalNotice(
+    internal: InternalRun,
+    notice: NonNullable<AiRunRecord['terminalNotice']>,
+  ): void {
+    if (this.disposed || internal.exited || internal.record.mode !== 'terminal') {
+      return
+    }
+    internal.record.terminalNotice = notice
+    this.notifyChange(internal.record)
   }
 
   /**
@@ -2638,7 +3296,10 @@ export class AiTaskManager {
     record: AiRunRecord,
     changeType: AiRunChangeType = 'update',
   ): void {
-    if (!this.disposed) this.scheduleSessionStatePersist()
+    if (!this.disposed) {
+      this.scheduleSessionStatePersist()
+      this.syncShellForegroundTracking(record)
+    }
     for (const listener of Array.from(this.listeners)) {
       try {
         listener(record, changeType)
@@ -2686,6 +3347,8 @@ export class AiTaskManager {
         record.errorMessage = INTERRUPTED_RUN_ERROR_MESSAGE
         normalizedActiveState = true
       }
+      // Only a session that is still running has something running in it.
+      if (!canAttachLiveTerminal) clearShellTerminalName(record, this.shellTitles)
       // Never trust a stale pid. Persistent attach reports the broker-owned
       // process identity again through onAttached.
       record.pid = undefined
@@ -2733,20 +3396,34 @@ export class AiTaskManager {
       this.runs.set(record.id, internal)
       this.runSequence += 1
       if (canAttachLiveTerminal) {
+        // Until the broker confirms the reattach, anything wrong is about a
+        // run restored at startup: show it on the run, but pop no Notice for
+        // something the user did not just do.
+        let reattached = false
         try {
           const terminalHandle = dispatcher.attach!(
             record.terminalSessionId ?? '',
             {
               onData: (chunk) => this.handleTerminalData(internal, chunk),
               onExit: (outcome) => this.handleExit(internal, outcome),
-              onAttached: (pid, transcriptPath) =>
-                this.handleTerminalAttached(internal, pid, transcriptPath),
+              onAttached: (pid, transcriptPath) => {
+                reattached = true
+                this.handleTerminalAttached(internal, pid, transcriptPath)
+              },
               onUnavailable: (transcriptPath) =>
                 this.markTerminalUnavailable(
                   internal,
                   replay,
                   transcriptPath,
+                  { quiet: !reattached },
                 ),
+              onConnectionLost: () =>
+                this.setTerminalNotice(
+                  internal,
+                  terminalConnectionLostNotice(!reattached),
+                ),
+              onInputDropped: () =>
+                this.setTerminalNotice(internal, terminalInputDroppedNotice()),
             },
           )
           if (!internal.exited) {
@@ -2759,9 +3436,26 @@ export class AiTaskManager {
             '[AiTaskManager] Failed to attach restored terminal',
             error,
           )
-          this.markTerminalUnavailable(internal, replay)
+          this.markTerminalUnavailable(internal, replay, undefined, { quiet: true })
           normalizedActiveState = true
         }
+      }
+    }
+    // A run kept only for the terminals beside it goes when none came back.
+    for (const [runId, internal] of this.runs) {
+      if (internal.record.viewClosed && !this.hasChildRuns(runId)) {
+        this.runs.delete(runId)
+        normalizedActiveState = true
+      }
+    }
+    // A terminal whose run did not come back with it (a stopped run is not
+    // kept by a reload inside its persist window) owns itself, so the pane
+    // shows it under a row of its own (LEV-385).
+    for (const internal of this.runs.values()) {
+      const parentRunId = internal.record.parentRunId
+      if (parentRunId !== undefined && !this.runs.has(parentRunId)) {
+        delete internal.record.parentRunId
+        normalizedActiveState = true
       }
     }
     if (normalizedActiveState) this.persistSessionStateNow()
@@ -2779,6 +3473,7 @@ export class AiTaskManager {
     internal: InternalRun,
     fallbackReplay?: string,
     trustedTranscriptPath?: string,
+    notice: { quiet?: boolean } = {},
   ): void {
     if (this.disposed) {
       // A late broker callback belongs to an old manager lifetime. Never let
@@ -2817,6 +3512,9 @@ export class AiTaskManager {
         totalLength: fallbackReplay.length,
       }
     }
+    if (internal.record.mode === 'terminal') {
+      internal.record.terminalNotice = terminalInterruptedNotice(notice.quiet === true)
+    }
     const record = internal.record
     if (
       typeof trustedTranscriptPath === 'string' &&
@@ -2844,8 +3542,11 @@ export class AiTaskManager {
     const snapshots: AiRunSessionSnapshot[] = []
     for (const internal of this.runs.values()) {
       // Stopped records auto-close once their log persist finishes and should
-      // not reappear if the app reloads inside that short window.
-      if (internal.record.status === 'stopped') continue
+      // not reappear if the app reloads inside that short window. One kept
+      // for the terminals opened beside it stays their row after a reload.
+      if (internal.record.status === 'stopped' && !internal.record.viewClosed) {
+        continue
+      }
       const preserveLiveTerminalAttachment =
         ACTIVE_STATUSES.has(internal.record.status) &&
         internal.record.mode === 'terminal' &&
@@ -2861,7 +3562,10 @@ export class AiTaskManager {
           : undefined,
         pid: undefined,
       }
-      const terminalReplay = internal.terminalData?.chunks.join('')
+      // A run kept only as a row shows no screen again.
+      const terminalReplay = internal.record.viewClosed
+        ? undefined
+        : internal.terminalData?.chunks.join('')
       snapshots.push({
         record,
         ...(terminalReplay ? { terminalReplay } : {}),
@@ -2897,10 +3601,22 @@ export class AiTaskManager {
     }
   }
 
+  /** Waits for the Windows ConPTY probe before resolveRunMode; headless skips it. */
+  private async ensureTerminalSupportSettled(requested?: AiRunMode): Promise<void> {
+    const mode = requested ?? this.deps.getRunMode?.() ?? 'headless'
+    const terminal = this.deps.terminal
+    if (mode !== 'terminal' || !terminal?.ensureSupported) return
+    try {
+      await terminal.ensureSupported()
+    } catch (error) {
+      this.deps.log?.('warn', '[AiTaskManager] Terminal capability check failed', error)
+    }
+  }
+
   /**
    * Effective run mode: an explicit request wins over the settings accessor;
    * terminal degrades to the conversation/headless pipeline when the
-   * capability is missing or the platform lacks a PTY wrapper (win32).
+   * capability is missing or unproven (Windows without a working ConPTY).
    */
   private resolveRunMode(requested?: AiRunMode): AiRunMode {
     const mode = requested ?? this.deps.getRunMode?.() ?? 'headless'
@@ -2909,12 +3625,24 @@ export class AiTaskManager {
     return 'terminal'
   }
 
+  /**
+   * Every start path, a dialog or not, ends here: a folder this device has
+   * not approved never spawns, even if the note changed after the caller
+   * asked (LEV-390).
+   */
+  private assertWorkingFolderAllowed(prepared: PreparedAiRun): void {
+    if (this.deps.isWorkingFolderAllowed === undefined) return
+    const run: RunFolder = {
+      cwd: prepared.cwd,
+      cwdIsVault: prepared.cwdIsVault === true,
+      trust: prepared.trustFolder === true,
+    }
+    if (this.deps.isWorkingFolderAllowed(run)) return
+    throw new AiWorkingFolderNotAllowedError(prepared, prepared.cwd ?? '', run.trust)
+  }
+
   private resolveCwd(configCwd: string | undefined): string | undefined {
-    const basePath = this.getVaultBasePath()
-    if (configCwd === undefined) return basePath
-    if (isAbsolutePathLike(configCwd)) return configCwd
-    if (basePath === undefined) return undefined
-    return joinCwd(basePath, configCwd)
+    return resolveTaskFolder(configCwd, this.getVaultBasePath())
   }
 
   /** Duck-typed FileSystemAdapter.getBasePath (desktop only) */

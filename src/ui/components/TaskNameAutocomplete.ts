@@ -1,8 +1,9 @@
+import { isProjectInstructionsFrontmatter } from '@/features/project/instructions/ProjectInstructionsConfig';
 import { Notice, TFile, TFolder, App, TAbstractFile, EventRef } from 'obsidian'
 ;
-import { t } from '../../i18n';
-import type { TaskNameValidator } from '../../types';
-import type { TaskChuteView } from '../../features/core/views/TaskChuteView';
+import { t } from '@/i18n';
+import type { TaskNameValidator } from '@/types';
+import type { TaskChuteView } from '@/features/core/views/TaskChuteView';
 
 export interface TaskNameAutocompleteOptions {
   view?: TaskChuteView;
@@ -168,7 +169,7 @@ export class TaskNameAutocomplete {
     this.inputElement = inputElement;
     this.containerElement = containerElement;
     this.view = options?.view;
-    this.doc = options?.doc ?? document;
+    this.doc = options?.doc ?? activeDocument;
     this.win = options?.win ?? window;
   }
 
@@ -223,7 +224,13 @@ export class TaskNameAutocomplete {
     
     const processFolder = (folder: TFolder) => {
       for (const child of folder.children) {
-        if (child instanceof TFile && child.extension === 'md') {
+        if (
+          child instanceof TFile &&
+          child.extension === 'md' &&
+          !isProjectInstructionsFrontmatter(
+            this.plugin.app.metadataCache.getFileCache(child)?.frontmatter,
+          )
+        ) {
           suggestions.push({
             type: 'project',
             name: child.basename,
@@ -354,7 +361,7 @@ export class TaskNameAutocomplete {
       if (match.suggestion.type === 'project') {
         const badge = this.doc.win.createSpan();
         badge.className = 'suggestion-badge';
-        badge.textContent = t('addTask.suggestionTemplateBadge', 'Template');
+        badge.textContent = t('taskChuteView.addTask.suggestionTemplateBadge', 'Template');
         title.appendChild(badge);
       }
 

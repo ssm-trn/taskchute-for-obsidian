@@ -14,10 +14,11 @@
  *   - computeTerminalSize falls back to 120x30 when the pane has no
  *     measurable pixel size (always true in jsdom)
  */
-import { AiRunPaneController } from '../../../src/features/ai-task/ui/AiRunPaneController'
-import type { AiRunPaneControllerHost } from '../../../src/features/ai-task/ui/AiRunPaneController'
-import type { TerminalViewAdapterLike } from '../../../src/features/ai-task/ui/TerminalViewAdapter'
-import type { AiRunRecord } from '../../../src/features/ai-task/types'
+import { Notice } from 'obsidian'
+import { AiRunPaneController } from '@/features/ai-task/ui/AiRunPaneController'
+import type { AiRunPaneControllerHost } from '@/features/ai-task/ui/AiRunPaneController'
+import type { TerminalViewAdapterLike } from '@/features/ai-task/ui/TerminalViewAdapter'
+import type { AiRunRecord } from '@/features/ai-task/types'
 
 type ChangeListener = (record: AiRunRecord) => void
 type TerminalDataListener = (chunk: string) => void
@@ -429,7 +430,7 @@ describe('AiRunPaneController terminal mode', () => {
     })
 
     const size = controller.computeTerminalSize()
-    // 40% of the parent height minus the pane chrome, divided by the cell
+    // Half of the parent height minus the pane chrome, divided by the cell
     // height; the exact cell constants live in the controller — assert sane
     // bounds (strictly below the 120x30 fallback, so a fallback return
     // cannot masquerade as a measurement) instead of duplicating them here.
@@ -537,5 +538,240 @@ describe('AiRunPaneController terminal mode', () => {
 
     expect(manager.snapshotProviderUnregisterCount).toBe(1)
     expect(manager.snapshotProvider).toBeNull()
+  })
+
+  // LEV-377: what the terminal machinery reports is shown beside xterm, never
+  // written into it, in a row of its own, and each new notice is announced once.
+  test('shows a terminal notice as a banner below the terminal host and announces each new one once', () => {
+    const notice = Notice as unknown as jest.Mock
+    notice.mockClear()
+    controller.mount(container)
+    const run = createRun()
+    manager.emit(run)
+    const adapter = adapters[0]
+
+    run.terminalNotice = { kind: 'connection-lost', message: 'Lost the connection', seq: 1 }
+    manager.emit(run)
+    manager.emit(run)
+
+    const body = container.querySelector('.ai-run-pane__body--terminal')
+    const host = body?.querySelector('.ai-run-pane__terminal-host')
+    const banner = container.querySelector('.ai-run-pane__terminal-notice')
+    expect(banner?.querySelector('.ai-run-pane__terminal-notice-text')?.textContent).toBe(
+      'Lost the connection',
+    )
+    expect(banner?.getAttribute('data-kind')).toBe('connection-lost')
+    // xterm opens in the host; the banner is its sibling after it, so the
+    // host shrinks (and xterm refits) instead of being painted over.
+    expect(adapter.opened?.container).toBe(host)
+    expect(banner?.parentElement).toBe(body)
+    expect(host?.nextElementSibling).toBe(banner)
+    expect(notice).toHaveBeenCalledTimes(1)
+    expect(notice).toHaveBeenCalledWith('Lost the connection')
+    expect(adapter.written.join('')).not.toContain('Lost the connection')
+  })
+
+  test('two notices raised in the same millisecond are both shown and announced', () => {
+    const notice = Notice as unknown as jest.Mock
+    notice.mockClear()
+    controller.mount(container)
+    const run = createRun()
+    manager.emit(run)
+
+    run.terminalNotice = { kind: 'connection-lost', message: 'Lost the connection', seq: 7 }
+    manager.emit(run)
+    run.terminalNotice = { kind: 'input-dropped', message: 'Input was not sent', seq: 8 }
+    manager.emit(run)
+
+    expect(notice.mock.calls.map((call: unknown[]) => call[0])).toEqual([
+      'Lost the connection',
+      'Input was not sent',
+    ])
+    expect(container.querySelectorAll('.ai-run-pane__terminal-notice')).toHaveLength(1)
+    expect(container.querySelector('.ai-run-pane__terminal-notice')?.getAttribute('data-kind')).toBe(
+      'input-dropped',
+    )
+  })
+
+  test('the banner can be dismissed and stays dismissed until a new notice', () => {
+    controller.mount(container)
+    const run = createRun()
+    manager.emit(run)
+    run.terminalNotice = { kind: 'connection-lost', message: 'Lost the connection', seq: 1 }
+    manager.emit(run)
+
+    container.querySelector<HTMLElement>('.ai-run-pane__terminal-notice-close')?.click()
+    manager.emit(run)
+    expect(container.querySelector('.ai-run-pane__terminal-notice')).toBeNull()
+
+    run.terminalNotice = { kind: 'interrupted', message: 'Stopped', seq: 2 }
+    manager.emit(run)
+    expect(container.querySelector('.ai-run-pane__terminal-notice-text')?.textContent).toBe('Stopped')
+  })
+
+  test('a notice cleared from the record (the run ended normally) removes the banner', () => {
+    controller.mount(container)
+    const run = createRun()
+    manager.emit(run)
+    run.terminalNotice = { kind: 'connection-lost', message: 'Lost the connection', seq: 1 }
+    manager.emit(run)
+
+    run.terminalNotice = undefined
+    run.status = 'succeeded'
+    manager.emit(run)
+
+    expect(container.querySelector('.ai-run-pane__terminal-notice')).toBeNull()
+  })
+
+  test('a quiet notice (a run restored at startup) gets the banner but no popup', () => {
+    const notice = Notice as unknown as jest.Mock
+    notice.mockClear()
+    controller.mount(container)
+    const run = createRun()
+    manager.emit(run)
+
+    run.terminalNotice = { kind: 'interrupted', message: 'Stopped', seq: 3, quiet: true }
+    run.status = 'interrupted'
+    manager.emit(run)
+
+    expect(container.querySelector('.ai-run-pane__terminal-notice-text')?.textContent).toBe('Stopped')
+    expect(notice).not.toHaveBeenCalled()
+  })
+
+  test('a notice already on a record when the pane mounts is shown without a popup', () => {
+    const notice = Notice as unknown as jest.Mock
+    notice.mockClear()
+    manager.records.push(
+      createRun({
+        status: 'failed',
+        terminalNotice: { kind: 'start-failed', message: 'Node.js was not found.', seq: 5 },
+      }),
+    )
+
+    controller.mount(container)
+
+    expect(container.querySelector('.ai-run-pane__terminal-notice-text')?.textContent).toBe(
+      'Node.js was not found.',
+    )
+    expect(notice).not.toHaveBeenCalled()
+  })
+
+  describe('a start the broker refused for reasons of its own (LEV-405)', () => {
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
+    function failedRun() {
+      return createRun({
+        status: 'failed',
+        terminalNotice: {
+          kind: 'start-failed',
+          message: 'The terminal could not start: Terminal root ownership identity could not be recorded',
+          seq: 11,
+          restartable: true,
+        },
+      })
+    }
+    function restartableManager(live: number) {
+      const restartTerminals = jest.fn(() => Promise.resolve())
+      Object.assign(manager, {
+        canRestartTerminals: () => true,
+        countLiveTerminals: () => live,
+        restartTerminals,
+      })
+      return restartTerminals
+    }
+    const button = () =>
+      container.querySelector<HTMLButtonElement>('.ai-run-pane__terminal-notice-action')
+
+    test('offers to restart the terminals, asking first when that ends running ones', async () => {
+      const restartTerminals = restartableManager(2)
+      const confirm = jest.fn(() => Promise.resolve(true))
+      host.confirm = confirm
+      controller.mount(container)
+      manager.emit(failedRun())
+
+      expect(button()?.textContent).toBe('Restart terminals')
+      button()?.click()
+      await flush()
+
+      expect(confirm).toHaveBeenCalledWith(
+        expect.objectContaining({ message: expect.stringContaining('2 running terminal') as unknown }),
+      )
+      expect(restartTerminals).toHaveBeenCalledTimes(1)
+    })
+
+    test('stops the AI tasks\' timers through the view first, and says so', async () => {
+      const order: string[] = []
+      const restartTerminals = restartableManager(2)
+      restartTerminals.mockImplementation(() => {
+        order.push('terminals')
+        return Promise.resolve()
+      })
+      Object.assign(manager, { countLiveTerminalTasks: () => 1 })
+      host.stopAiTaskTimersForTerminalRestart = jest.fn(() => {
+        order.push('timers')
+        return Promise.resolve()
+      })
+      const confirm = jest.fn(() => Promise.resolve(true))
+      host.confirm = confirm
+      controller.mount(container)
+      manager.emit(failedRun())
+
+      button()?.click()
+      await flush()
+
+      expect(confirm).toHaveBeenCalledWith(
+        expect.objectContaining({ message: expect.stringContaining('1 running AI task') as unknown }),
+      )
+      expect(order).toEqual(['timers', 'terminals'])
+    })
+
+    test('restarts at once when no terminal is running', async () => {
+      const restartTerminals = restartableManager(0)
+      const confirm = jest.fn(() => Promise.resolve(true))
+      host.confirm = confirm
+      controller.mount(container)
+      manager.emit(failedRun())
+
+      button()?.click()
+      await flush()
+
+      expect(confirm).not.toHaveBeenCalled()
+      expect(restartTerminals).toHaveBeenCalledTimes(1)
+    })
+
+    test('keeps the running terminals when the user says no', async () => {
+      const restartTerminals = restartableManager(1)
+      host.confirm = jest.fn(() => Promise.resolve(false))
+      controller.mount(container)
+      manager.emit(failedRun())
+
+      button()?.click()
+      await flush()
+
+      expect(restartTerminals).not.toHaveBeenCalled()
+    })
+
+    test('offers nothing for other failures, or where terminals do not run in a broker', () => {
+      restartableManager(0)
+      controller.mount(container)
+      manager.emit(
+        createRun({
+          status: 'failed',
+          terminalNotice: { kind: 'start-failed', message: 'Node.js was not found.', seq: 12 },
+        }),
+      )
+      expect(button()).toBeNull()
+
+      Object.assign(manager, { canRestartTerminals: () => false })
+      const later = failedRun()
+      later.id = 'run-2'
+      later.terminalNotice = { ...later.terminalNotice!, seq: 13 }
+      manager.emit(later)
+      controller.openRun('run-2')
+      const shown = container.querySelector('.ai-run-pane__body--terminal.is-active')
+      expect(shown?.querySelector('.ai-run-pane__terminal-notice-text')?.textContent).toContain(
+        'ownership identity',
+      )
+      expect(shown?.querySelector('.ai-run-pane__terminal-notice-action')).toBeNull()
+    })
   })
 })

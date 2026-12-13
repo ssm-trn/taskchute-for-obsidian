@@ -1,7 +1,7 @@
 import { TFile } from 'obsidian'
-import TaskCompletionController, { TaskCompletionControllerHost } from '../../../src/ui/task/TaskCompletionController'
-import type { TaskInstance } from '../../../src/types'
-import { ProjectNoteSyncService } from '../../../src/features/project/services/ProjectNoteSyncService'
+import TaskCompletionController, { TaskCompletionControllerHost } from '@/ui/task/TaskCompletionController'
+import type { DayComment, TaskInstance } from '@/types'
+import { ProjectNoteSyncService } from '@/features/project/services/ProjectNoteSyncService'
 
 const setActiveDocument = (doc: Document): void => {
   ;(globalThis as typeof globalThis & { activeDocument: Document }).activeDocument = doc
@@ -26,7 +26,7 @@ jest.mock('obsidian', () => {
   }
 })
 
-jest.mock('../../../src/features/project/services/ProjectNoteSyncService', () => {
+jest.mock('@/features/project/services/ProjectNoteSyncService', () => {
   return {
     ProjectNoteSyncService: jest.fn().mockImplementation(() => ({
       getProjectNotePath: jest.fn().mockResolvedValue('Projects/Note.md'),
@@ -36,37 +36,8 @@ jest.mock('../../../src/features/project/services/ProjectNoteSyncService', () =>
 })
 
 describe('TaskCompletionController', () => {
-  beforeAll(() => {
-    const proto = HTMLElement.prototype as unknown as {
-      createEl?: (
-        tag: string,
-        options?: { cls?: string; text?: string; attr?: Record<string, string>; type?: string },
-      ) => HTMLElement
-    }
-    if (!proto.createEl) {
-      proto.createEl = function (tag, options) {
-        const element = document.createElement(tag)
-        if (options?.cls) {
-          element.classList.add(...options.cls.split(' ').filter(Boolean))
-        }
-        if (options?.text) {
-          element.textContent = options.text
-        }
-        if (options?.attr) {
-          Object.entries(options.attr).forEach(([key, value]) => {
-            if (value !== undefined) {
-              element.setAttribute(key, value)
-            }
-          })
-        }
-        if (options?.type) {
-          (element as HTMLInputElement).type = options.type
-        }
-        this.appendChild(element)
-        return element
-      }
-    }
-  })
+  // createEl comes from tests/setup/obsidian-dom-globals.ts, which installs it
+  // on Node.prototype before any test body runs.
 
   const createHost = () => {
     const storage = new Map<string, string>()
@@ -165,6 +136,69 @@ describe('TaskCompletionController', () => {
     expect(appendCommentDelta).toHaveBeenCalledWith(
       '2025-10-09',
       expect.objectContaining({ executionComment: 'Great work', focusLevel: 5, energyLevel: 4 }),
+    )
+  })
+
+  test('a comment loaded with the list is read again from the log before editing (LEV-463)', async () => {
+    const { host, storage } = createHost()
+    const controller = new TaskCompletionController(host)
+    // What this pane loaded; another pane has rewritten it since.
+    const inst = {
+      instanceId: 'inst-loaded',
+      state: 'done',
+      comment: 'old text',
+      focusLevel: 2,
+      energyLevel: 2,
+      task: { path: 'TASKS/sample.md', name: 'sample' },
+      startTime: new Date('2025-10-09T08:00:00Z'),
+      stopTime: new Date('2025-10-09T09:00:00Z'),
+    } as unknown as TaskInstance
+    storage.set('LOGS/2025-10-tasks.json', JSON.stringify({
+      taskExecutions: {
+        '2025-10-09': [
+          { instanceId: 'inst-loaded', executionComment: 'newer text', focusLevel: 5, energyLevel: 4 },
+        ],
+      },
+    }))
+
+    const read = controller as unknown as {
+      getExistingTaskComment: (instance: TaskInstance) => Promise<{ executionComment?: string; focusLevel?: number } | null>
+    }
+    expect(await read.getExistingTaskComment(inst)).toEqual(
+      expect.objectContaining({ executionComment: 'newer text', focusLevel: 5 }),
+    )
+
+    // Not in the log at all: what was loaded still counts.
+    storage.set('LOGS/2025-10-tasks.json', JSON.stringify({ taskExecutions: {} }))
+    expect(await read.getExistingTaskComment(inst)).toEqual(
+      expect.objectContaining({ executionComment: 'old text', focusLevel: 2 }),
+    )
+  })
+
+  test('a comment saved in this window wins over a log that has not caught up (LEV-463)', async () => {
+    const { host, storage } = createHost()
+    const controller = new TaskCompletionController(host)
+    const inst = {
+      instanceId: 'inst-saved',
+      state: 'done',
+      task: { path: 'TASKS/sample.md', name: 'sample' },
+      startTime: new Date('2025-10-09T08:00:00Z'),
+      stopTime: new Date('2025-10-09T09:00:00Z'),
+    } as unknown as TaskInstance
+    storage.set('LOGS/2025-10-tasks.json', JSON.stringify({
+      taskExecutions: {
+        '2025-10-09': [{ instanceId: 'inst-saved', executionComment: 'before', focusLevel: 1, energyLevel: 1 }],
+      },
+    }))
+
+    const actions = controller as unknown as {
+      saveTaskComment: (instance: TaskInstance, payload: { comment: string; energy: number; focus: number }) => Promise<void>
+      getExistingTaskComment: (instance: TaskInstance) => Promise<{ executionComment?: string } | null>
+    }
+    await actions.saveTaskComment(inst, { comment: 'after', energy: 3, focus: 3 })
+
+    expect(await actions.getExistingTaskComment(inst)).toEqual(
+      expect.objectContaining({ executionComment: 'after' }),
     )
   })
 
@@ -292,5 +326,59 @@ describe('TaskCompletionController', () => {
       setActiveDocument(originalActiveDocument)
       saveSpy.mockRestore()
     }
+  })
+
+  test('lists the comments written while the task ran between the ratings and the notes, each deletable (LEV-347)', async () => {
+    const { host } = createHost()
+    const at = (time: string) => new Date(`2025-10-09T${time}:00`).getTime()
+    const comments: DayComment[] = [
+      { id: 'c1', at: at('08:05'), text: 'Outline done', instanceId: 'inst-3', updatedAt: at('08:05') },
+      { id: 'c2', at: at('08:20'), text: 'Asked for review', instanceId: 'inst-3', updatedAt: at('08:20') },
+    ]
+    host.getRunningComments = () => comments
+    host.deleteRunningComment = jest.fn((_inst, comment: DayComment, redraw: () => void) => {
+      comments.splice(comments.findIndex((c) => c.id === comment.id), 1)
+      redraw()
+    })
+    host.updateRunningComment = jest.fn((_inst, comment: DayComment, text: string, redraw: () => void) => {
+      comments.find((c) => c.id === comment.id)!.text = text
+      redraw()
+    })
+    const controller = new TaskCompletionController(host)
+    const inst = {
+      instanceId: 'inst-3',
+      state: 'done',
+      task: { path: 'TASKS/sample.md', name: 'sample' },
+    } as unknown as TaskInstance
+
+    await controller.showTaskCompletionModal(inst)
+    const recap = document.querySelector<HTMLElement>('.taskchute-comment-recap')!
+    expect(recap).not.toBeNull()
+    // Under the energy rating, above the notes.
+    expect(recap.previousElementSibling?.textContent).toContain('Energy:')
+    expect(recap.nextElementSibling?.querySelector('textarea')).not.toBeNull()
+    expect(Array.from(recap.querySelectorAll('.taskchute-comment-text')).map((n) => n.textContent)).toEqual([
+      'Outline done',
+      'Asked for review',
+    ])
+    // Clicking the text opens nothing; the pencil rewrites it in place.
+    recap.querySelector<HTMLElement>('.taskchute-comment-text')!.click()
+    expect(document.querySelector('.taskchute-comment-editor')).toBeNull()
+    recap.querySelector<HTMLButtonElement>('.taskchute-comment-edit')!.click()
+    const input = recap.querySelector<HTMLTextAreaElement>('li.is-editing textarea')!
+    expect(input.value).toBe('Outline done')
+    input.value = 'Outline finished'
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }))
+    expect(host.updateRunningComment).toHaveBeenCalledWith(inst, comments[0], 'Outline finished', expect.any(Function))
+    expect(Array.from(recap.querySelectorAll('.taskchute-comment-text')).map((n) => n.textContent)).toEqual([
+      'Outline finished',
+      'Asked for review',
+    ])
+
+    recap.querySelector<HTMLButtonElement>('.taskchute-comment-delete')!.click()
+    expect(host.deleteRunningComment).toHaveBeenCalledWith(inst, expect.objectContaining({ id: 'c1' }), expect.any(Function))
+    expect(Array.from(recap.querySelectorAll('.taskchute-comment-text')).map((n) => n.textContent)).toEqual([
+      'Asked for review',
+    ])
   })
 })

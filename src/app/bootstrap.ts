@@ -1,14 +1,19 @@
+import { registerGoalCommands } from "@/features/goal/registerGoalCommands"
+import { registerProjectInstructionsSync } from "@/features/project/instructions/registerProjectInstructionsSync"
+import { registerProjectInstructionsCommand } from "@/features/project/instructions/registerProjectInstructionsCommand"
+import { registerProjectInstructionsMigration } from "@/features/project/instructions/migrateProjectInstructions"
 import 'obsidian'
 import { TaskChuteView } from "../features/core/views/TaskChuteView"
 import { TaskChuteSettingTab } from "../settings"
-import { VIEW_TYPE_TASKCHUTE, VIEW_TYPE_PROJECT_BOARD, type TaskChutePlugin } from "../types"
+import { VIEW_TYPE_TASKCHUTE, VIEW_TYPE_PROJECT_BOARD, VIEW_TYPE_GOAL_TREE, type TaskChutePlugin } from "../types"
+import { GoalTreeView } from "@/features/goal/ui/GoalTreeView"
 import { TaskChuteViewController } from "./taskchute/TaskChuteViewController"
 import { createCommandRegistrar } from "../commands/registerTaskCommands"
 import type { CommandRegistrar } from "../types/Commands"
 import { RibbonManager } from "./ribbon/RibbonManager"
-import { LocaleCoordinator } from "./locale/LocaleCoordinator"
 import { initializeLocaleManager } from "../i18n"
 import { ensureRequiredFolders, initializeServices } from "./serviceFactory"
+import { isRendererReloadRequested } from "@/features/ai-task/registerProcessCleanup"
 import { DEFAULT_SETTINGS } from "../settings"
 import type { TaskChuteSettings } from "../types"
 import ProjectBoardView from "../ui/project/ProjectBoardView"
@@ -20,6 +25,8 @@ import {
 import { TaskIdManager } from "../services/TaskIdManager"
 import { ReminderSystemManager } from "../features/reminder/services/ReminderSystemManager"
 import { createAiTaskManager } from "../features/ai-task"
+import { registerAiTaskCommands } from "../features/ai-task/registerAiTaskCommands"
+import { registerAiRequestProtocol } from "../features/ai-task/uri/registerAiRequestProtocol"
 import type { AiTaskManager } from "../features/ai-task/services/AiTaskManager"
 import { createLicenseManager } from "../features/license"
 
@@ -36,7 +43,9 @@ export async function prepareSettings(
   if (!settings.slotKeys) settings.slotKeys = {}
   if (typeof settings.useOrderBasedSort !== "boolean")
     settings.useOrderBasedSort = true
-  if (!settings.languageOverride) settings.languageOverride = "auto"
+  // Retired setting: the plugin now always follows Obsidian's language.
+  // Dropped so it stops being written back to data.json.
+  Reflect.deleteProperty(settings, "languageOverride")
   if (typeof settings.showTaskCreationAdvancedSettings !== "boolean") {
     settings.showTaskCreationAdvancedSettings = false
   }
@@ -51,9 +60,9 @@ export async function prepareSettings(
   if (typeof settings.aiTaskEnabled !== "boolean") {
     settings.aiTaskEnabled = false
   }
-  if (settings.aiTaskRunMode !== "terminal" && settings.aiTaskRunMode !== "headless") {
-    settings.aiTaskRunMode = "terminal"
-  }
+  // There is no run-mode setting any more: runs use the terminal where it can
+  // run and fall back to conversation mode elsewhere. Drop a stored choice.
+  delete settings.aiTaskRunMode
   if (!Number.isFinite(settings.aiTaskLogRetentionDays)) {
     settings.aiTaskLogRetentionDays = 30
   } else {
@@ -141,14 +150,41 @@ export async function bootstrapPlugin(
   const { pathManager, dayStateService, routineAliasService } =
     await initializeServices(plugin)
 
-  await ensureRequiredFolders(pathManager)
+  // A window that is about to reload (an update from before LEV-391) gets no
+  // settings writes: one cut short leaves data.json half-written.
+  pathManager.canSaveSettingsNow = () => !isRendererReloadRequested(plugin.app)
+  plugin.register(() => pathManager.dispose())
 
-  try {
-    const taskIdManager = new TaskIdManager(plugin)
-    await taskIdManager.ensureAllTaskIds()
-  } catch (error) {
-    plugin._log?.("warn", "Failed to assign task IDs", error)
-  }
+  // Not during load: Obsidian lists the vault's folders only later, and
+  // deciding Task or Tasks before that would make an empty Tasks (LEV-458).
+  // The task IDs wait too: before then the task folder may resolve to the
+  // new plural name while the old tasks are still in the singular one.
+  // Obsidian keeps this callback after the plugin is turned off, so an
+  // instance unloaded before the layout is ready must not touch the vault.
+  let unloaded = false
+  // Its definitions are read once when it is registered, before the folders
+  // are known; the project folder hint is redrawn once they are.
+  let settingTab: TaskChuteSettingTab | null = null
+  plugin.register(() => {
+    unloaded = true
+  })
+  plugin.app.workspace.onLayoutReady(() => {
+    if (unloaded) return
+    void (async () => {
+      await ensureRequiredFolders(pathManager)
+      if (unloaded) return
+      try {
+        settingTab?.update()
+      } catch (error) {
+        plugin._log?.("warn", "Failed to refresh the settings tab", error)
+      }
+      try {
+        await new TaskIdManager(plugin).ensureAllTaskIds()
+      } catch (error) {
+        plugin._log?.("warn", "Failed to assign task IDs", error)
+      }
+    })()
+  })
 
   // Before the settings tab: registering a tab makes Obsidian read its
   // definitions right away to build the search index, and the pro page decides
@@ -165,12 +201,11 @@ export async function bootstrapPlugin(
   // Also before the settings tab, and for the same reason: that first read
   // resolves every label through t(), so the locale has to be settled or the
   // whole pane is captured in English no matter what Obsidian's language is.
-  // LocaleCoordinator re-runs this below once the listeners it notifies exist;
-  // repeating it with the same override is a no-op.
-  initializeLocaleManager(plugin.settings.languageOverride ?? "auto")
+  initializeLocaleManager()
 
   try {
-    plugin.addSettingTab(new TaskChuteSettingTab(plugin.app, plugin))
+    settingTab = new TaskChuteSettingTab(plugin.app, plugin)
+    plugin.addSettingTab(settingTab)
   } catch (error) {
     plugin._log?.("warn", "Settings tab not available:", error)
   }
@@ -185,6 +220,11 @@ export async function bootstrapPlugin(
     (leaf) => new ProjectBoardView(leaf, plugin),
   )
 
+  plugin.registerView(
+    VIEW_TYPE_GOAL_TREE,
+    (leaf) => new GoalTreeView(leaf, plugin),
+  )
+
   const viewController = new TaskChuteViewController(plugin)
   const commandRegistrar: CommandRegistrar = createCommandRegistrar(
     plugin,
@@ -194,15 +234,14 @@ export async function bootstrapPlugin(
     (icon, title, callback) => plugin.addRibbonIcon(icon, title, callback),
     () => viewController.activateView(),
   )
-  const localeCoordinator = new LocaleCoordinator({
-    commandRegistrar,
-    ribbonManager,
-    viewController,
-  })
-
-  localeCoordinator.initialize(plugin.settings.languageOverride ?? "auto")
   ribbonManager.initialize()
   commandRegistrar.initialize()
+  registerAiTaskCommands(plugin)
+  registerAiRequestProtocol(plugin, viewController)
+  registerProjectInstructionsSync(plugin)
+  registerProjectInstructionsCommand(plugin)
+  registerProjectInstructionsMigration(plugin)
+  registerGoalCommands(plugin)
 
   // Initialize reminder system (always enabled)
   let reminderManager: ReminderSystemManager | undefined
@@ -242,7 +281,6 @@ export async function bootstrapPlugin(
     viewController,
     commandRegistrar,
     ribbonManager,
-    localeCoordinator,
     reminderManager,
     aiTaskManager,
   })

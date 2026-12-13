@@ -97,6 +97,24 @@ describe('style regressions', () => {
     expect(visiblePane).toMatch(/display:\s*flex;/)
   })
 
+  test('the AI pane keeps to the view padding and is framed like the task list', () => {
+    const css = styles()
+    // Inside the view's side padding, like the task list: no bleed past it.
+    expect(readRule(css, '.ai-pane-container {')).not.toMatch(/margin-(?:left|right):/)
+
+    // The task list's line and corners, with the corners clipping the fill.
+    const frame = /border:\s*1px solid var\(--background-modifier-border\);[\s\S]*border-radius:\s*var\(--tc-radius-sm\);/
+    expect(readRule(css, '.task-list {')).toMatch(frame)
+    const pane = readRule(css, '.ai-run-pane {')
+    expect(pane).toMatch(frame)
+    expect(pane).toMatch(/overflow:\s*hidden;/)
+  })
+
+  test("a running task's comment popover lists three one-line comments", () => {
+    const body = readRule(styles(), '.taskchute-task-comments-popover .taskchute-day-comments-window__body {')
+    expect(body).toMatch(/height:\s*calc\(var\(--tc-comment-row-height\) \* 3\);/)
+  })
+
   test('the AI pane splitter is a row-resize handle that hides while collapsed', () => {
     const css = styles()
     const resizer = readRule(css, '.ai-pane-resizer {')
@@ -178,9 +196,28 @@ describe('style regressions', () => {
     )
     expect(splitIcon).toMatch(/width:\s*14px;/)
     expect(splitIcon).toMatch(/height:\s*14px;/)
-    const expand = readRule(css, '.ai-run-pane button.ai-run-pane__expand {')
-    expect(expand).toMatch(/min-height:\s*0;/)
-    expect(expand).toMatch(/background-color:\s*transparent;/)
+  })
+
+  test("the pane's icon-only buttons are bare squares without a frame", () => {
+    const rule = readRule(styles(), '.ai-run-pane button.ai-run-pane__collapse,')
+    for (const name of [
+      'ai-run-pane__expand',
+      'ai-run-pane__sidebar-toggle',
+      'ai-run-pane__sidebar-files',
+      'ai-run-pane__sidebar-history',
+      'ai-session-history__refresh',
+      'ai-session-history__archived',
+      'ai-session-history__resume',
+      'ai-session-history__archive',
+    ]) {
+      expect(rule).toContain(`.ai-run-pane button.${name}`)
+    }
+    expect(rule).toMatch(/width:\s*24px;/)
+    expect(rule).toMatch(/height:\s*24px;/)
+    expect(rule).toMatch(/min-height:\s*0;/)
+    expect(rule).toMatch(/border:\s*none;/)
+    expect(rule).toMatch(/box-shadow:\s*none;/)
+    expect(rule).toMatch(/background-color:\s*transparent;/)
   })
 
   test('Obsidian-linked AI task icon keeps space from the task title', () => {
@@ -347,6 +384,39 @@ describe('style regressions', () => {
     expect(hiddenRule).toMatch(/display:\s*none;/)
   })
 
+  // #105: a bare `.is-hidden { display: none }` also matched Obsidian's own
+  // `.is-hidden` elements and broke switching between stacked tabs. Every
+  // rule has to pin `is-hidden` to one of the plugin's own classes.
+  test('never styles is-hidden on its own', () => {
+    const css = styles().replace(/\/\*[\s\S]*?\*\//g, '')
+    const preludes = [...css.matchAll(/([^{}]+)\{/g)].map((match) => match[1])
+    const bare = preludes
+      .flatMap((prelude) => prelude.split(','))
+      .map((selector) => selector.trim())
+      .filter((selector) => /(?:^|[\s>+~])\.is-hidden(?![\w-])/.test(selector))
+
+    expect(bare).toEqual([])
+  })
+
+  test('hides the elements the plugin marks is-hidden', () => {
+    const css = styles()
+
+    // The idle task row hides its arrow and end time.
+    const timeRule = readRule(css, '.task-time-arrow.is-hidden')
+    expect(timeRule).toContain('.task-time-stop.is-hidden')
+    expect(timeRule).toMatch(/display:\s*none;/)
+
+    // RoutineController's inline form uses these group classes.
+    const routineRule = readRule(css, '.routine-form__weekly.is-hidden')
+    expect(routineRule).toContain('.routine-weekly-group.is-hidden')
+    expect(routineRule).toContain('.routine-monthly-group.is-hidden')
+
+    // CalendarExportModal toggles the recurrence setting's info block.
+    expect(readRule(css, '.taskchute-calendar-export-modal .setting-item-info.is-hidden')).toMatch(
+      /display:\s*none;/,
+    )
+  })
+
   test('routine edit monthly heading stays hidden over generic form labels', () => {
     const css = styles()
     const lastFormLabelRuleIndex = css.lastIndexOf('.form-label {')
@@ -461,6 +531,32 @@ describe('style regressions', () => {
 
     expect(recipeHandleHoverRule).toContain('.recipe-run-step:hover .recipe-step-drag-handle:hover')
     expect(recipeHandleHoverRule).toMatch(/opacity:\s*1;/)
+  })
+
+  test('the recipe reorder grip stays visible on touch screens, which have no hover (LEV-345)', () => {
+    const css = styles()
+    const touchRule = readRule(css, '.recipe-step-row .recipe-list-drag-handle,')
+    expect(touchRule).toContain('.recipe-run-step .recipe-step-drag-handle')
+    expect(touchRule).toMatch(/opacity:\s*0\.6;/)
+    const mobileRule = readRule(css, '.is-mobile .recipe-step-row .recipe-list-drag-handle,')
+    expect(mobileRule).toMatch(/opacity:\s*0\.6;/)
+  })
+
+  test('"+ Add step" lines up with the step inputs: past the grip, short of the remove button (LEV-345)', () => {
+    const css = styles()
+    const rule = readRule(css, '.recipe-editor-fields .recipe-add-step-button {')
+    expect(rule).toContain('width: calc(100% - 18px - 8px - 34px - 8px)')
+    expect(rule).toContain('margin-left: calc(18px + 8px)')
+    expect(rule).toContain('height: var(--input-height)')
+    const mobile = readRule(css, '.is-mobile .recipe-editor-fields .recipe-add-step-button {')
+    expect(mobile).toContain('margin-left: calc(28px + 8px)')
+    // The grip it measures past is that wide on a phone.
+    expect(readRule(css, '.is-mobile .recipe-editor-fields .recipe-list-drag-handle {')).toContain('width: 28px')
+  })
+
+  test('"Remove recipe" sits below Cancel on a phone (LEV-345)', () => {
+    const css = styles()
+    expect(readRule(css, '.is-mobile .modal-button-container .recipe-unassign-button {')).toMatch(/order:\s*-2;/)
   })
 
   test('touch devices explicitly suppress sticky row hover for hidden controls', () => {

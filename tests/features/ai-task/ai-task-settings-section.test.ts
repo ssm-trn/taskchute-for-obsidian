@@ -7,9 +7,10 @@
  */
 import type { SettingDefinitionItem, SettingDefinitionRender } from 'obsidian'
 import { Notice, Platform, Setting, mockApp } from 'obsidian'
-import { DEFAULT_SETTINGS } from '../../../src/settings'
-import { TaskChuteSettingTab } from '../../../src/settings/SettingsTab'
-import { createAiTaskManager } from '../../../src/features/ai-task'
+import { DEFAULT_SETTINGS } from '@/settings'
+import { VIEW_TYPE_TASKCHUTE } from '@/types'
+import { TaskChuteSettingTab } from '@/settings/SettingsTab'
+import { createAiTaskManager } from '@/features/ai-task'
 import { createFakeLicenseManager } from '../license/fakeLicenseManager'
 import {
   findByKey,
@@ -17,15 +18,15 @@ import {
   flatten,
   headings,
   pageNamed,
-} from '../../settings/definitionHelpers'
+} from '@tests/settings/definitionHelpers'
 
-jest.mock('../../../src/features/ai-task', () => ({
+jest.mock('@/features/ai-task', () => ({
   createAiTaskManager: jest.fn(),
 }))
 
 const selectFileMock = jest.fn<Promise<string | null>, [unknown?]>()
 jest.mock(
-  '../../../src/features/ai-task/services/ElectronDirectoryPicker',
+  '@/features/ai-task/services/ElectronDirectoryPicker',
   () => ({
     ElectronDirectoryPicker: jest.fn(() => ({ selectFile: selectFileMock })),
   }),
@@ -172,35 +173,43 @@ describe('TaskChute AI task settings section', () => {
 
     const items = tab.getSettingDefinitions()
     expect(findByKey(items, 'aiTaskEnabled')?.name).toBe('Enable AI tasks')
-    expect(findByKey(items, 'aiTaskRunMode')?.control.type).toBe('dropdown')
     expect(findByKey(items, 'aiTaskLogRetentionDays')?.control.type).toBe(
       'number',
     )
   })
 
-  /**
-   * resolveRunMode() degrades every run to the conversation pipeline where no
-   * pseudoterminal exists, so offering "Terminal (interactive)" there named a
-   * mode the platform could never enter. The row becomes an explanation, and
-   * the stored value is left alone so moving the vault to a Mac restores it.
-   */
-  test('replaces the run mode choice with a note where no pseudoterminal exists', () => {
-    Platform.isMacOS = false
-    Platform.isLinux = false
-    Platform.isWin = true
-
+  test('offers the default AI a human task runs on, Claude Code unless chosen', async () => {
+    expect(DEFAULT_SETTINGS.aiTaskDefaultHost).toBe('claude')
     const { tab, plugin } = createTab()
-    plugin.settings.aiTaskRunMode = 'terminal'
+
+    const row = findByKey(tab.getSettingDefinitions(), 'aiTaskDefaultHost')
+    expect(row?.name).toBe('Default AI')
+    expect(row?.control.type).toBe('dropdown')
+    expect(Object.keys((row?.control as { options: Record<string, string> }).options)).toEqual([
+      'claude',
+      'codex',
+      'cursor',
+    ])
+
+    await tab.setControlValue('aiTaskDefaultHost', 'codex')
+    expect(plugin.settings.aiTaskDefaultHost).toBe('codex')
+    await tab.setControlValue('aiTaskDefaultHost', 'gpt')
+    expect(plugin.settings.aiTaskDefaultHost).toBe('claude')
+  })
+
+  // LEV-320: runs use the terminal where it can run and fall back to
+  // conversation mode elsewhere, so there is nothing to choose.
+  test.each([
+    ['macOS', { isMacOS: true, isLinux: false, isWin: false }],
+    ['Windows', { isMacOS: false, isLinux: false, isWin: true }],
+    ['an OS without a pseudoterminal', { isMacOS: false, isLinux: false, isWin: false }],
+  ])('offers no run mode setting on %s', (_os, flags) => {
+    Object.assign(Platform, flags)
+    const { tab } = createTab()
 
     const items = tab.getSettingDefinitions()
     expect(findByKey(items, 'aiTaskRunMode')).toBeUndefined()
-
-    const row = findByName(items, 'Run mode')
-    expect(row).toBeDefined()
-    expect(row?.control).toBeUndefined()
-    expect(row?.desc).toContain('Conversation mode')
-    // Left untouched: the choice survives a move to a supported platform.
-    expect(plugin.settings.aiTaskRunMode).toBe('terminal')
+    expect(findByName(items, 'Run mode')).toBeUndefined()
   })
 
   /**
@@ -235,7 +244,7 @@ describe('TaskChute AI task settings section', () => {
       createAiTaskManagerMock.mockReturnValue(manager)
       const { tab, plugin } = createTab()
       const view = { onAiTaskSettingsChanged: jest.fn() }
-      mockApp.workspace.getLeavesOfType.mockReturnValue([{ view }])
+      mockApp.workspace.getLeavesOfType.mockImplementation((type: string) => (type === VIEW_TYPE_TASKCHUTE ? [{ view }] : []))
 
       await tab.setControlValue('aiTaskEnabled', true)
 
@@ -252,7 +261,7 @@ describe('TaskChute AI task settings section', () => {
       plugin.settings.aiTaskEnabled = true
       plugin.aiTaskManager = manager
       const view = { onAiTaskSettingsChanged: jest.fn() }
-      mockApp.workspace.getLeavesOfType.mockReturnValue([{ view }])
+      mockApp.workspace.getLeavesOfType.mockImplementation((type: string) => (type === VIEW_TYPE_TASKCHUTE ? [{ view }] : []))
 
       await tab.setControlValue('aiTaskEnabled', false)
 
@@ -420,38 +429,6 @@ describe('TaskChute AI task settings section', () => {
       expect(plugin.settings.aiTaskEnabled).toBe(false)
       expect(createAiTaskManagerMock).not.toHaveBeenCalled()
       expect(plugin.aiTaskManager).toBeUndefined()
-    })
-  })
-
-  describe('run mode', () => {
-    test('offers terminal and headless, defaulting to terminal', () => {
-      const { tab } = createTab()
-
-      const control = findByKey(tab.getSettingDefinitions(), 'aiTaskRunMode')
-        ?.control as { options: Record<string, string> } | undefined
-      expect(Object.keys(control?.options ?? {})).toEqual([
-        'terminal',
-        'headless',
-      ])
-      expect(tab.getControlValue('aiTaskRunMode')).toBe('terminal')
-    })
-
-    test('reflects a stored headless preference', () => {
-      const { tab, plugin } = createTab()
-      plugin.settings.aiTaskRunMode = 'headless'
-
-      expect(tab.getControlValue('aiTaskRunMode')).toBe('headless')
-    })
-
-    test('persists a change and normalizes anything unknown', async () => {
-      const { tab, plugin } = createTab()
-
-      await tab.setControlValue('aiTaskRunMode', 'headless')
-      expect(plugin.settings.aiTaskRunMode).toBe('headless')
-      expect(plugin.saveSettings).toHaveBeenCalledTimes(1)
-
-      await tab.setControlValue('aiTaskRunMode', 'bogus')
-      expect(plugin.settings.aiTaskRunMode).toBe('terminal')
     })
   })
 

@@ -21,18 +21,20 @@ import {
   SHELL_SESSION_ARGS,
   type AiRunChangeType,
   type AiTaskManagerDeps,
-} from '../../../src/features/ai-task/services/AiTaskManager'
+} from '@/features/ai-task/services/AiTaskManager'
 import type {
   AiDispatcher,
   AiGraceTimer,
   AiRunExitOutcome,
-} from '../../../src/features/ai-task/services/dispatchers/Dispatcher'
+} from '@/features/ai-task/services/dispatchers/Dispatcher'
 import type {
   AiTerminalDispatcher,
   TerminalRunCallbacks,
   TerminalRunRequest,
-} from '../../../src/features/ai-task/services/dispatchers/TerminalDispatcher'
-import type { AiRunRecord } from '../../../src/features/ai-task/types'
+} from '@/features/ai-task/services/dispatchers/TerminalDispatcher'
+import type { AiRunRecord } from '@/features/ai-task/types'
+import type { ShellForegroundProbe } from '@/features/ai-task/services/terminal-title/ShellForegroundProbe'
+import type { ShellForegroundSample } from '@/features/ai-task/services/terminal-title/foregroundSnapshot'
 
 function flushPromises(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0))
@@ -82,6 +84,8 @@ interface HarnessOptions {
   withGetShellPath?: boolean
   withTerminal?: boolean
   timer?: AiGraceTimer
+  probeShellForeground?: ShellForegroundProbe
+  shellArgs?: readonly string[]
 }
 
 function createShellHarness(options: HarnessOptions = {}) {
@@ -113,7 +117,7 @@ function createShellHarness(options: HarnessOptions = {}) {
         getFileCache: jest.fn(() => ({ frontmatter: { ai_task: true } })),
       },
     },
-    dispatchers: { claude: headless, codex: headless },
+    dispatchers: { claude: headless, codex: headless, cursor: headless },
     binaryLocator: { resolve: jest.fn(async () => '/bin/claude') },
     logWriter: { writeRunLog, writeTerminalRunLog, pruneOldLogs },
     terminal: withTerminal
@@ -123,6 +127,10 @@ function createShellHarness(options: HarnessOptions = {}) {
           makeTempFilePath,
           readAndDeleteFile,
           ...(options.withGetShellPath ?? true ? { getShellPath } : {}),
+          ...(options.shellArgs ? { getShellArgs: () => options.shellArgs! } : {}),
+          ...(options.probeShellForeground
+            ? { probeShellForeground: options.probeShellForeground }
+            : {}),
         }
       : undefined,
     getRunMode: () => 'terminal',
@@ -142,6 +150,14 @@ function createShellHarness(options: HarnessOptions = {}) {
 }
 
 describe('AiTaskManager.startShellSession spawn shape', () => {
+  test("passes the terminal's own shell arguments when it has them (Windows PowerShell)", () => {
+    const harness = createShellHarness({ shellArgs: ['-NoLogo'] })
+
+    harness.manager.startShellSession()
+
+    expect(harness.terminal.last.request.extraArgs).toEqual(['-NoLogo'])
+  })
+
   test('synchronously spawns the login shell through the terminal dispatcher', () => {
     const harness = createShellHarness()
 
@@ -161,6 +177,7 @@ describe('AiTaskManager.startShellSession spawn shape', () => {
       rows: 28,
       cols: 100,
       transcriptPath: record.transcriptPath,
+      mayReplaceBroker: expect.any(Function) as unknown,
     })
     expect(harness.getShellPath).toHaveBeenCalled()
     expect(record.host).toBe('shell')
@@ -457,5 +474,397 @@ describe('AiTaskManager dispose covers shell sessions (zombie guard)', () => {
 
     expect(harness.readAndDeleteFile).toHaveBeenCalledWith(transcriptPath)
     expect(harness.writeTerminalRunLog).not.toHaveBeenCalled()
+  })
+})
+
+describe('AiTaskManager shell session tab names (LEV-376)', () => {
+  const title = (text: string) => `\u001b]0;${text}\u0007`
+  const CLAUDE = { pid: 100, name: 'Claude Code' }
+
+  /** Fires timers by hand; the foreground monitor is the only user here. */
+  class ManualTimer implements AiGraceTimer {
+    private nextId = 1
+    readonly pending = new Map<number, () => void>()
+    setTimeout = (handler: () => void): number => {
+      const id = this.nextId++
+      this.pending.set(id, handler)
+      return id
+    }
+    clearTimeout = (id: number): void => {
+      this.pending.delete(id)
+    }
+    async fire(): Promise<void> {
+      const handlers = Array.from(this.pending.values())
+      this.pending.clear()
+      for (const handler of handlers) handler()
+      await flushPromises()
+    }
+  }
+
+  let clock = 1_000_000
+  beforeEach(() => {
+    clock = 1_000_000
+    jest.spyOn(Date, 'now').mockImplementation(() => clock)
+  })
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  function setup() {
+    const timer = new ManualTimer()
+    let answer: ShellForegroundSample | null = { program: null }
+    const probe = jest.fn<ReturnType<ShellForegroundProbe>, Parameters<ShellForegroundProbe>>(
+      async (paths) => new Map(paths.map((path) => [path, answer])),
+    )
+    const harness = createShellHarness({ timer, probeShellForeground: probe })
+    const changes: AiRunRecord[] = []
+    harness.manager.onChange((record) => changes.push({ ...record }))
+    return {
+      ...harness,
+      timer,
+      probe,
+      changes,
+      answer: (next: ShellForegroundSample | null) => {
+        answer = next
+      },
+    }
+  }
+
+  test('a program in the foreground names the tab: its title, then "Terminal" again once it exits', async () => {
+    const h = setup()
+    const record = h.manager.startShellSession({ name: 'ターミナル' })
+
+    // At the prompt: nothing to name.
+    clock += 300
+    await h.timer.fire()
+    expect(h.probe).toHaveBeenCalledWith([record.transcriptPath])
+    expect(record.terminalLabel).toBeUndefined()
+
+    // `claude` starts and names itself; the early poll sees it in the foreground.
+    clock += 1000
+    h.answer({ program: CLAUDE })
+    h.terminal.last.emitData(`${title('✳ Claude Code')}welcome`)
+    expect(record.terminalTitle).toBe('Claude Code')
+    clock += 300
+    await h.timer.fire()
+    expect(record.terminalLabel).toBe('Claude Code')
+
+    // Its conversation title replaces it straight away, and is announced.
+    clock += 100
+    const before = h.changes.length
+    h.terminal.last.emitData(title('⠂ ID63 書き直し'))
+    expect(record.terminalLabel).toBe('ID63 書き直し')
+    expect(h.changes.length).toBe(before + 1)
+    expect(h.changes[h.changes.length - 1].terminalLabel).toBe('ID63 書き直し')
+
+    // /exit: back at the prompt.
+    clock += 2000
+    h.answer({ program: null })
+    await h.timer.fire()
+    expect(record.terminalLabel).toBeUndefined()
+    expect(record.terminalTitle).toBeUndefined()
+  })
+
+  test("spinner frames of the same title don't bring the next poll forward", async () => {
+    const h = setup()
+    h.manager.startShellSession({ name: 'ターミナル' })
+    h.answer({ program: CLAUDE })
+    await h.timer.fire()
+    h.terminal.last.emitData(title('⠂ ID63 書き直し'))
+    await h.timer.fire()
+    const polls = h.probe.mock.calls.length
+    const scheduled = Array.from(h.timer.pending.keys())
+    for (const frame of ['⠐', '⠂', '⠐', '✳']) {
+      h.terminal.last.emitData(title(`${frame} ID63 書き直し`))
+    }
+    // The regular poll is still the one scheduled; nothing was brought forward.
+    expect(Array.from(h.timer.pending.keys())).toEqual(scheduled)
+    expect(h.probe).toHaveBeenCalledTimes(polls)
+  })
+
+  test('a program without a title is named after itself', async () => {
+    const h = setup()
+    const record = h.manager.startShellSession({ name: 'ターミナル' })
+    h.answer({ program: { pid: 7, name: 'Codex' } })
+    await h.timer.fire()
+    expect(record.terminalLabel).toBe('Codex')
+  })
+
+  test('an ended session goes back to its own name, and polling stops', async () => {
+    const h = setup()
+    const record = h.manager.startShellSession({ name: 'ターミナル' })
+    h.answer({ program: CLAUDE })
+    await h.timer.fire()
+    h.terminal.last.emitData(title('ID63 書き直し'))
+    expect(record.terminalLabel).toBe('ID63 書き直し')
+    expect(h.timer.pending.size).toBe(1)
+
+    h.terminal.last.exit({ status: 'succeeded', exitCode: 0, signal: null })
+    expect(record.terminalLabel).toBeUndefined()
+    expect(record.terminalTitle).toBeUndefined()
+    // The pane hears about the exit with the name already gone.
+    const last = h.changes[h.changes.length - 1]
+    expect(last.status).toBe('succeeded')
+    expect(last.terminalLabel).toBeUndefined()
+    expect(h.timer.pending.size).toBe(0)
+    const calls = h.probe.mock.calls.length
+    await h.timer.fire()
+    expect(h.probe).toHaveBeenCalledTimes(calls)
+  })
+
+  test('dispose stops polling', async () => {
+    const h = setup()
+    h.manager.startShellSession({ name: 'ターミナル' })
+    h.manager.dispose()
+    // Only the dispose-time force-kill escalation may remain scheduled.
+    await h.timer.fire()
+    expect(h.probe).not.toHaveBeenCalled()
+  })
+
+  test('without foreground detection the latest title is kept as the name', () => {
+    const harness = createShellHarness()
+    const record = harness.manager.startShellSession({ name: 'ターミナル' })
+    harness.terminal.last.emitData(title('vim notes.md'))
+    expect(record.terminalLabel).toBe('vim notes.md')
+  })
+})
+
+/**
+ * When the terminal machinery itself fails, the terminal used to show nothing:
+ * a red tab over an empty screen, and keystrokes that went nowhere. The
+ * manager now puts a localized notice on the run record for the pane to show.
+ * It never goes into the PTY stream: a full-screen TUI would be corrupted by
+ * it, and it would replay with the terminal after a reload.
+ */
+describe('AiTaskManager terminal machinery notices', () => {
+  function replayOf(
+    harness: ReturnType<typeof createShellHarness>,
+    runId: string,
+  ): string {
+    const chunks: string[] = []
+    const unsubscribe = harness.manager.onTerminalData(runId, (chunk) => chunks.push(chunk))
+    unsubscribe()
+    return chunks.join('')
+  }
+
+  test('a missing Node.js fails the shell with a notice, not terminal output', () => {
+    const harness = createShellHarness()
+    const record = harness.manager.startShellSession()
+
+    harness.terminal.last.exit({
+      status: 'failed',
+      exitCode: null,
+      signal: null,
+      errorMessage: 'Node.js was not found.',
+      terminalFailure: 'node-not-found',
+    })
+
+    const run = harness.manager.getRun(record.id)
+    expect(run?.status).toBe('failed')
+    expect(run?.terminalNotice).toMatchObject({ kind: 'start-failed' })
+    expect(run?.terminalNotice?.message).toContain('Node.js was not found. The terminal needs Node.js to run.')
+    expect(replayOf(harness, record.id)).toBe('')
+  })
+
+  test('any other start failure carries the broker reason', () => {
+    const harness = createShellHarness()
+    const record = harness.manager.startShellSession()
+
+    harness.terminal.last.exit({
+      status: 'failed',
+      exitCode: null,
+      signal: null,
+      errorMessage: 'Terminal process owner watchdog is unavailable',
+      terminalFailure: 'broker-refused',
+    })
+
+    expect(harness.manager.getRun(record.id)?.terminalNotice?.message).toBe(
+      'The terminal could not start: Terminal process owner watchdog is unavailable',
+    )
+  })
+
+  test('an ordinary non-zero exit carries no notice', () => {
+    const harness = createShellHarness()
+    const record = harness.manager.startShellSession()
+    harness.terminal.last.emitData('bye\r\n')
+
+    harness.terminal.last.exit({
+      status: 'failed',
+      exitCode: 1,
+      signal: null,
+      errorMessage: 'Process exited with code 1',
+    })
+
+    expect(harness.manager.getRun(record.id)?.terminalNotice).toBeUndefined()
+    expect(replayOf(harness, record.id)).toBe('bye\r\n')
+  })
+
+  test('a lost connection and dropped input update the notice and notify listeners', () => {
+    const harness = createShellHarness()
+    const record = harness.manager.startShellSession()
+    const callbacks = harness.terminal.last.callbacks
+    const notices: string[] = []
+    harness.manager.onChange((changed) => {
+      if (changed.id === record.id && changed.terminalNotice) {
+        notices.push(changed.terminalNotice.kind)
+      }
+    })
+
+    callbacks.onConnectionLost?.()
+    callbacks.onInputDropped?.()
+
+    expect(notices).toEqual(['connection-lost', 'input-dropped'])
+    // Still running: termination is being confirmed, not yet given up.
+    expect(harness.manager.getRun(record.id)?.status).toBe('running')
+    expect(replayOf(harness, record.id)).toBe('')
+  })
+
+  test('a run that then ends normally drops its connection notice', () => {
+    const harness = createShellHarness()
+    const record = harness.manager.startShellSession()
+    harness.terminal.last.callbacks.onConnectionLost?.()
+    expect(harness.manager.getRun(record.id)?.terminalNotice?.kind).toBe('connection-lost')
+
+    harness.terminal.last.exit({ status: 'succeeded', exitCode: 0, signal: null })
+
+    expect(harness.manager.getRun(record.id)?.terminalNotice).toBeUndefined()
+  })
+
+  test('notices raised in the same millisecond still get distinct, increasing sequence numbers', () => {
+    const harness = createShellHarness()
+    const record = harness.manager.startShellSession()
+    const seqs: number[] = []
+    harness.manager.onChange((changed) => {
+      if (changed.id === record.id && changed.terminalNotice) seqs.push(changed.terminalNotice.seq)
+    })
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000)
+    try {
+      harness.terminal.last.callbacks.onConnectionLost?.()
+      harness.terminal.last.callbacks.onInputDropped?.()
+    } finally {
+      now.mockRestore()
+    }
+
+    expect(seqs).toHaveLength(2)
+    expect(seqs[1]).toBeGreaterThan(seqs[0] ?? Infinity)
+  })
+
+  test('giving up on the session marks it interrupted with a notice', () => {
+    const harness = createShellHarness()
+    const record = harness.manager.startShellSession()
+
+    harness.terminal.last.callbacks.onUnavailable?.()
+
+    const run = harness.manager.getRun(record.id)
+    expect(run?.status).toBe('interrupted')
+    expect(run?.terminalNotice).toMatchObject({
+      kind: 'interrupted',
+      message: 'This terminal can no longer be reached, so it was stopped.',
+    })
+    expect(replayOf(harness, record.id)).toBe('')
+  })
+})
+
+describe('AiTaskManager.restartTerminals (LEV-405)', () => {
+  const stopped = (): AiRunExitOutcome => ({ status: 'stopped', exitCode: null, signal: 'SIGTERM' })
+
+  function manualTimer() {
+    const pending = new Map<number, { callback: () => void; ms: number }>()
+    let nextId = 1
+    const timer: AiGraceTimer = {
+      setTimeout: (callback, ms) => {
+        const id = nextId++
+        pending.set(id, { callback, ms })
+        return id
+      },
+      clearTimeout: (id) => {
+        pending.delete(id)
+      },
+    }
+    /** Fire every timer due within ms, in order. */
+    const run = (ms: number) => {
+      for (const [id, entry] of [...pending].sort((a, b) => a[1].ms - b[1].ms)) {
+        if (entry.ms > ms || !pending.has(id)) continue
+        pending.delete(id)
+        entry.callback()
+      }
+    }
+    return { timer, run }
+  }
+
+  function withBroker(options: HarnessOptions = {}) {
+    const harness = createShellHarness(options)
+    const replaceBroker = jest.fn(() => Promise.resolve())
+    Object.assign(harness.terminal, { replaceBroker })
+    return { ...harness, replaceBroker }
+  }
+
+  test('is offered only where terminals run in a broker that can be replaced', () => {
+    expect(createShellHarness().manager.canRestartTerminals()).toBe(false)
+    expect(withBroker().manager.canRestartTerminals()).toBe(true)
+  })
+
+  test('stops every terminal, waits for them to end, then replaces the broker', async () => {
+    const { manager, terminal, replaceBroker } = withBroker()
+    manager.startShellSession()
+    manager.startShellSession()
+    expect(manager.countLiveTerminals()).toBe(2)
+
+    const restart = manager.restartTerminals()
+    await flushPromises()
+    expect(terminal.runs.map((run) => run.stop.mock.calls.length)).toEqual([1, 1])
+    expect(replaceBroker).not.toHaveBeenCalled()
+
+    terminal.runs[0].exit(stopped())
+    await flushPromises()
+    expect(replaceBroker).not.toHaveBeenCalled()
+    terminal.runs[1].exit(stopped())
+    await restart
+
+    expect(replaceBroker).toHaveBeenCalledTimes(1)
+    expect(manager.countLiveTerminals()).toBe(0)
+  })
+
+  test('force-kills a terminal that does not end, and gives up waiting after a while', async () => {
+    const { timer, run } = manualTimer()
+    const { manager, terminal, replaceBroker } = withBroker({ timer })
+    manager.startShellSession()
+
+    const restart = manager.restartTerminals()
+    run(1500)
+    expect(terminal.last.forceKill).toHaveBeenCalledTimes(1)
+    expect(replaceBroker).not.toHaveBeenCalled()
+
+    run(10_000)
+    await restart
+    // The broker client refuses while a session is left; that error reaches the user.
+    expect(replaceBroker).toHaveBeenCalledTimes(1)
+  })
+
+  test('lets a refused terminal start on a new broker only when it is the only one running', () => {
+    const { manager, terminal } = withBroker()
+    manager.startShellSession()
+    const first = terminal.last.request
+    expect(first.mayReplaceBroker?.()).toBe(true)
+
+    manager.startShellSession()
+    expect(first.mayReplaceBroker?.()).toBe(false)
+    expect(terminal.last.request.mayReplaceBroker?.()).toBe(false)
+
+    terminal.runs[0].exit(stopped())
+    expect(terminal.last.request.mayReplaceBroker?.()).toBe(true)
+  })
+
+  test('a shell is a terminal but not an AI task', () => {
+    const { manager } = withBroker()
+    manager.startShellSession()
+    expect(manager.countLiveTerminals()).toBe(1)
+    expect(manager.countLiveTerminalTasks()).toBe(0)
+  })
+
+  test('replaces the broker at once when no terminal is running', async () => {
+    const { manager, replaceBroker } = withBroker()
+    await manager.restartTerminals()
+    expect(replaceBroker).toHaveBeenCalledTimes(1)
   })
 })

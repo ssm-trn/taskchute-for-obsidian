@@ -4,7 +4,13 @@ module.exports = {
   roots: ['<rootDir>/tests'],
   testMatch: ['**/*.test.[tj]s?(x)'],
   moduleNameMapper: {
+    // Mirrors the `paths` map in tsconfig.test.json. Both have to be kept in
+    // step: tsc resolves the aliases for typecheck, Jest for the run.
+    '^@/(.*)$': '<rootDir>/src/$1',
+    '^@tests/(.*)$': '<rootDir>/tests/$1',
     '^obsidian$': '<rootDir>/__mocks__/obsidian.js',
+    // Filled in by esbuild at build time (esbuild.config.mjs); tests get a fixed one.
+    '^taskchute:build-info$': '<rootDir>/tests/setup/build-info-stub.js',
     // Real xterm probes canvas APIs jsdom lacks, and tests always mock the
     // TerminalViewAdapter anyway (never instantiate real xterm in jsdom).
     '^@xterm/xterm$': '<rootDir>/tests/setup/xterm-stub.js',

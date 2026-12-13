@@ -24,13 +24,23 @@
  * headless SIGTERM -> SIGKILL group-kill semantics for the wrapper pipeline;
  * the CLI itself sits in `script`'s own session and dies via the PTY SIGHUP
  * raised when the wrapper exits (see the gateway's spawn comment).
+ *
+ * Windows (`conpty` transport): no login shell to start from. The CLI runs
+ * directly (its argv never passes through PowerShell, whose 5.1 mangles
+ * quotes in native arguments), and for launchInShell runs the ConPTY host
+ * starts PowerShell in the same terminal once it exits; keys and resizes go
+ * as frames on the control pipe.
  */
 
 import { TERMINAL_EXIT_SENTINEL } from '../NodeProcessGateway'
-import { stableTimeoutSource } from '../../../../utils/stableTimer'
+import { stableTimeoutSource } from '@/utils/stableTimer'
 import type { ProcessGateway } from '../NodeProcessGateway'
 import type { ProcessLaunchError } from '../NodeProcessGateway'
 import { buildTerminalArgs } from '../TerminalArguments'
+import {
+  encodeConPtyInputFrame,
+  encodeConPtyResizeFrame,
+} from '../windows/ConPtyControlFrames'
 import { STOP_GRACE_MS } from './Dispatcher'
 import type { AiGraceTimer, AiRunExitOutcome } from './Dispatcher'
 import { buildTerminalShellLaunch } from './TerminalShellBootstrap'
@@ -44,10 +54,13 @@ export interface TerminalRunRequest {
   binaryArgsPrefix?: string[]
   /** Launch-only environment delta from the validated CLI LaunchSpec. */
   envPatch?: Readonly<Record<string, string | undefined>>
-  /** Fixed `claude`/`codex` command resolved by the fresh login shell. */
-  terminalCommand?: 'claude' | 'codex'
+  /**
+   * The agent's fixed command name (its definition's `command`, never task
+   * text), resolved by the fresh login shell.
+   */
+  terminalCommand?: string
   /** Fixed fallback used only when the validated absolute path vanished. */
-  terminalFallbackCommand?: 'claude' | 'codex'
+  terminalFallbackCommand?: string
   /** Initial prompt submitted into the REPL; '' opens a plain REPL */
   prompt: string
   /** Working directory for the child process */
@@ -61,6 +74,13 @@ export interface TerminalRunRequest {
   transcriptPath: string
   /** Run binaryPath + argv as a foreground job of a persistent login shell */
   launchInShell?: boolean
+  /**
+   * True when a new broker would end no other terminal of this window
+   * (LEV-405). Only the caller knows: after a plugin hot reload, terminals
+   * started before it stay on the previous broker client, which the new one
+   * cannot see. Without it, a refused session is not retried on a new broker.
+   */
+  mayReplaceBroker?(): boolean
 }
 
 export interface TerminalRunCallbacks {
@@ -77,6 +97,13 @@ export interface TerminalRunCallbacks {
    * path may accompany abnormal termination when attach replay was unusable.
    */
   onUnavailable?(transcriptPath?: string): void
+  /**
+   * Persistent session stopped answering; its termination is being confirmed
+   * and onUnavailable/onExit follows within a bounded time.
+   */
+  onConnectionLost?(): void
+  /** Keyboard input could not be delivered to the session. */
+  onInputDropped?(): void
 }
 
 export interface TerminalRunHandle {
@@ -104,6 +131,11 @@ export interface AiTerminalDispatcher {
   readonly isPersistent?: boolean
   /** Close this renderer's transport without killing broker-owned sessions. */
   detach?(): void
+  /**
+   * Stop the broker so the next session starts on a new one (LEV-405).
+   * Only once no session of this window is left on it.
+   */
+  replaceBroker?(): Promise<void>
   /**
    * Arm a broker-owned shutdown deadline for an ambiguous Obsidian
    * workspace quit. A renderer that reconnects before the deadline cancels
@@ -175,10 +207,11 @@ export class TerminalDispatcher implements AiTerminalDispatcher {
   ) {}
 
   start(request: TerminalRunRequest, callbacks: TerminalRunCallbacks): TerminalRunHandle {
+    const conpty = this.gateway.getPtyTransport?.() === 'conpty'
     const args = buildTerminalArgs(request.extraArgs, request.prompt)
     const binaryArgsPrefix = request.binaryArgsPrefix ?? []
     const executableArgs = [...binaryArgsPrefix, ...args]
-    const shellLaunch = request.launchInShell
+    const shellLaunch = request.launchInShell && !conpty
       ? buildTerminalShellLaunch(
           quoteCheckedShellPath(this.gateway.getShellPath()),
           request.binaryPath,
@@ -195,18 +228,33 @@ export class TerminalDispatcher implements AiTerminalDispatcher {
       rows: request.rows,
       cols: request.cols,
       transcriptPath: request.transcriptPath,
+      // Windows has no bootstrap shell: the ConPTY host starts one after the CLI.
+      ...(request.launchInShell && conpty ? { thenShell: true } : {}),
     })
 
-    const handle = this.gateway.spawnProcess({
-      command: ptyCommand.command,
-      args: ptyCommand.args,
-      cwd: request.cwd,
-      env: buildTerminalEnv({
-        ...this.gateway.getBaseEnv(),
-        ...(request.envPatch ?? {}),
-      }),
-      stdinMode: 'pipe',
+    const terminalEnv = buildTerminalEnv({
+      ...this.gateway.getBaseEnv(),
+      ...(request.envPatch ?? {}),
     })
+    const handle = this.gateway.spawnProcess(
+      conpty
+        ? {
+            command: ptyCommand.command,
+            args: ptyCommand.args,
+            cwd: request.cwd,
+            env: { ...terminalEnv, ...(ptyCommand.env ?? {}) },
+            // PowerShell may consume a redirected stdin.
+            stdinMode: 'ignore',
+            controlPipe: true,
+          }
+        : {
+            command: ptyCommand.command,
+            args: ptyCommand.args,
+            cwd: request.cwd,
+            env: terminalEnv,
+            stdinMode: 'pipe',
+          },
+    )
 
     let stopRequested = false
     let exited = false
@@ -281,10 +329,19 @@ export class TerminalDispatcher implements AiTerminalDispatcher {
       pid: handle.pid,
       write: (data) => {
         if (exited) return
+        if (conpty) {
+          if (data.length > 0) handle.writeControl?.(encodeConPtyInputFrame(data))
+          return
+        }
         handle.writeStdin?.(data)
       },
       resize: (cols, rows) => {
         if (exited) return
+        if (conpty) {
+          const frame = encodeConPtyResizeFrame(cols, rows)
+          if (frame !== null) handle.writeControl?.(frame)
+          return
+        }
         const normalizedCols = normalizeResizeDimension(cols)
         const normalizedRows = normalizeResizeDimension(rows)
         if (normalizedCols === null || normalizedRows === null) return

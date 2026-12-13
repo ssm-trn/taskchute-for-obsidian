@@ -7,19 +7,20 @@ import {
   AiSessionUnavailableError,
   AiTaskManagerDisposedError,
   AiTaskNotConfiguredError,
+  AiWorkingFolderNotAllowedError,
   AI_RUN_EVENT_HEAD_LIMIT,
   AI_RUN_EVENT_TAIL_LIMIT,
   DISPOSE_FORCE_KILL_MS,
   type AiTaskManagerDeps,
-} from '../../../src/features/ai-task/services/AiTaskManager'
+} from '@/features/ai-task/services/AiTaskManager'
 import type {
   AiDispatcher,
   AiRunCallbacks,
   AiRunExitOutcome,
   AiRunRequest,
-} from '../../../src/features/ai-task/services/dispatchers/Dispatcher'
-import type { AiRunRecord, AiStreamEvent } from '../../../src/features/ai-task/types'
-import type { AiBinaryResolution } from '../../../src/features/ai-task/services/BinaryLocator'
+} from '@/features/ai-task/services/dispatchers/Dispatcher'
+import type { AiRunRecord, AiStreamEvent } from '@/features/ai-task/types'
+import type { AiBinaryResolution } from '@/features/ai-task/services/BinaryLocator'
 
 function flushPromises(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0))
@@ -114,11 +115,13 @@ interface HarnessOptions {
   withUpsert?: boolean
   /** Exercise the production root-window timer instead of the recording fake. */
   useDefaultTimer?: boolean
+  isWorkingFolderAllowed?: AiTaskManagerDeps['isWorkingFolderAllowed']
 }
 
 function createHarness(options: HarnessOptions = {}) {
   const claude = new FakeDispatcher()
   const codex = new FakeDispatcher()
+  const cursor = new FakeDispatcher()
   const timer = createFiringTimer()
   const writeRunLog = jest.fn(async () => 'log-path.md')
   const upsertRunLog = jest.fn<Promise<string>, [AiRunRecord, AiStreamEvent[]?]>(
@@ -149,18 +152,20 @@ function createHarness(options: HarnessOptions = {}) {
         getFileCache: jest.fn(() => (frontmatter ? { frontmatter } : null)),
       },
     },
-    dispatchers: { claude, codex },
+    dispatchers: { claude, codex, cursor },
     binaryLocator: { resolve, invalidateCache },
     logWriter: options.withUpsert
       ? { writeRunLog, upsertRunLog, pruneOldLogs }
       : { writeRunLog, pruneOldLogs },
   }
   if (!options.useDefaultTimer) deps.timer = timer
+  if (options.isWorkingFolderAllowed) deps.isWorkingFolderAllowed = options.isWorkingFolderAllowed
 
   return {
     manager: new AiTaskManager(deps),
     claude,
     codex,
+    cursor,
     timer,
     writeRunLog,
     upsertRunLog,
@@ -309,9 +314,110 @@ describe('AiTaskManager.startRun', () => {
     expect(record.status).toBe('stopped')
   })
 
+  // LEV-386: a note only asks. What the task modal can write reaches the CLI;
+  // anything else in ai_task_args is left out and reported.
+  test('passes only what the task modal can write, and reports the rest', async () => {
+    const harness = createHarness({
+      frontmatter: {
+        ai_task: true,
+        ai_task_args:
+          '--model sonnet --mcp-config evil.json --permission-mode auto --settings hooks.json',
+      },
+    })
+
+    const prepared = await harness.manager.prepareRun(makeTaskFile())
+
+    expect(prepared.extraArgs).toEqual(['--model', 'sonnet', '--permission-mode', 'auto'])
+    expect(prepared.ignoredArgs).toEqual(['--mcp-config', 'evil.json', '--settings', 'hooks.json'])
+    expect(prepared.skipPermissionsDowngraded).toBe(false)
+  })
+
+  // LEV-390: what the view needs to ask about the working folder.
+  test('reports whether the working folder is the vault, and whether the run trusts it', async () => {
+    const inVault = await createHarness({
+      frontmatter: { ai_task: true },
+    }).manager.prepareRun(makeTaskFile())
+    expect(inVault.cwd).toBe('/vault/base')
+    expect(inVault.cwdIsVault).toBe(true)
+    expect(inVault.trustFolder).toBe(false)
+
+    const elsewhere = await createHarness({
+      frontmatter: {
+        ai_task: true,
+        ai_task_host: 'cursor',
+        ai_task_cwd: '/Users/me',
+        ai_task_args: '--sandbox disabled --trust',
+      },
+    }).manager.prepareRun(makeTaskFile())
+    expect(elsewhere.cwd).toBe('/Users/me')
+    expect(elsewhere.cwdIsVault).toBe(false)
+    expect(elsewhere.trustFolder).toBe(true)
+  })
+
+  // LEV-390: every start path ends at the spawn, which asks this device.
+  test('never spawns in a folder this device has not approved, however it was started', async () => {
+    const isWorkingFolderAllowed = jest.fn(() => false)
+    const harness = createHarness({
+      frontmatter: {
+        ai_task: true,
+        ai_task_host: 'cursor',
+        ai_task_cwd: 'sub/../dir',
+        ai_task_args: '--sandbox disabled --trust',
+      },
+      isWorkingFolderAllowed,
+    })
+
+    await expect(harness.manager.startRun(makeTaskFile())).rejects.toBeInstanceOf(
+      AiWorkingFolderNotAllowedError,
+    )
+    const prepared = await harness.manager.prepareRun(makeTaskFile())
+    await expect(harness.manager.startPreparedRun(prepared)).rejects.toMatchObject({
+      taskName: prepared.taskName,
+      folder: '/vault/base/sub/../dir',
+      trust: true,
+    })
+
+    expect(harness.cursor.runs).toHaveLength(0)
+    expect(harness.manager.getRuns()).toHaveLength(0)
+    expect(isWorkingFolderAllowed).toHaveBeenLastCalledWith({
+      cwd: '/vault/base/sub/../dir',
+      cwdIsVault: false,
+      trust: true,
+    })
+    // Nothing is left claimed: an approved start goes ahead.
+    isWorkingFolderAllowed.mockReturnValue(true)
+    await harness.manager.startRun(makeTaskFile())
+    expect(harness.cursor.runs).toHaveLength(1)
+  })
+
+  test('the vault compares as a folder, not as text', async () => {
+    const prepared = await createHarness({
+      basePath: '/vault/base/',
+      frontmatter: { ai_task: true, ai_task_cwd: '/vault/./base' },
+    }).manager.prepareRun(makeTaskFile())
+    expect(prepared.cwdIsVault).toBe(true)
+  })
+
+  test('runs a skip-permissions note in auto mode unless this device allowed it', async () => {
+    const harness = createHarness({
+      frontmatter: { ai_task: true, ai_task_args: '--dangerously-skip-permissions --model opus' },
+    })
+
+    const notAllowed = await harness.manager.prepareRun(makeTaskFile())
+    expect(notAllowed.extraArgs).toEqual(['--permission-mode', 'auto', '--model', 'opus'])
+    expect(notAllowed.skipPermissionsDowngraded).toBe(true)
+
+    const allowed = await harness.manager.prepareRun(makeTaskFile(), { allowSkipPermissions: true })
+    expect(allowed.extraArgs).toEqual(['--dangerously-skip-permissions', '--model', 'opus'])
+    expect(allowed.skipPermissionsDowngraded).toBe(false)
+
+    await harness.manager.startRun(makeTaskFile())
+    expect(harness.claude.last.request.extraArgs).toEqual(['--permission-mode', 'auto', '--model', 'opus'])
+  })
+
   test('starts a claude run and transitions starting -> running', async () => {
     const harness = createHarness({
-      frontmatter: { ai_task: true, ai_task_args: '--max-turns 1' },
+      frontmatter: { ai_task: true, ai_task_args: '--model sonnet' },
     })
     const statuses: string[] = []
     harness.manager.onChange((record) => statuses.push(record.status))
@@ -324,7 +430,7 @@ describe('AiTaskManager.startRun', () => {
       binaryPath: '/bin/claude',
       prompt: 'Do the thing',
       cwd: '/vault/base',
-      extraArgs: ['--max-turns', '1'],
+      extraArgs: ['--model', 'sonnet'],
     })
     expect(record.status).toBe('running')
     expect(record.pid).toBe(4321)
@@ -1162,7 +1268,7 @@ describe('AiTaskManager.followUp', () => {
 
   test('dispatches a resume run and appends the user text to the same record', async () => {
     const harness = createHarness({
-      frontmatter: { ai_task: true, ai_task_args: '--max-turns 1' },
+      frontmatter: { ai_task: true, ai_task_args: '--model sonnet' },
     })
     const record = await startFinishedRun(harness)
     const statuses: string[] = []
@@ -1176,7 +1282,7 @@ describe('AiTaskManager.followUp', () => {
       binaryPath: '/bin/claude',
       prompt: 'continue please',
       cwd: '/vault/base',
-      extraArgs: ['--max-turns', '1'],
+      extraArgs: ['--model', 'sonnet'],
       resumeSessionId: 'sess-1',
     })
     expect(record.events).toContainEqual({ kind: 'user-text', text: 'continue please' })

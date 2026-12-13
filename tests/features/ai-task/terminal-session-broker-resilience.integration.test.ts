@@ -20,13 +20,13 @@ import {
   getTerminalBrokerDescriptorPath,
   TerminalSessionBrokerClient,
   type TerminalBrokerSessionCallbacks,
-} from '../../../src/features/ai-task/services/TerminalSessionBroker'
-import { NodeProcessGateway } from '../../../src/features/ai-task/services/NodeProcessGateway'
-import { buildTerminalBrokerSource } from '../../../src/features/ai-task/services/TerminalSessionBrokerSource'
-import { TERMINAL_SESSION_GUARD_SOURCE } from '../../../src/features/ai-task/services/TerminalSessionGuardSource'
-import { TERMINAL_SESSION_OWNER_WATCHDOG_SOURCE } from '../../../src/features/ai-task/services/TerminalSessionOwnerWatchdogSource'
-import { describePosix, testWithBinaries } from '../../support/platform'
-import { waitUntil, waitUntilAllGone } from './brokerTestUtils'
+} from '@/features/ai-task/services/TerminalSessionBroker'
+import { NodeProcessGateway } from '@/features/ai-task/services/NodeProcessGateway'
+import { buildTerminalBrokerSource } from '@/features/ai-task/services/TerminalSessionBrokerSource'
+import { TERMINAL_SESSION_GUARD_SOURCE } from '@/features/ai-task/services/TerminalSessionGuardSource'
+import { TERMINAL_SESSION_OWNER_WATCHDOG_SOURCE } from '@/features/ai-task/services/TerminalSessionOwnerWatchdogSource'
+import { describePosix, testWithBinaries } from '@tests/support/platform'
+import { answerBrokerProof, waitUntil, waitUntilAllGone } from './brokerTestUtils'
 
 function writeFileSync(
   path: Parameters<typeof fsWriteFileSync>[0],
@@ -2303,8 +2303,11 @@ describePosix('TerminalSessionBroker resilience', () => {
   test('an attach ACK timeout terminates through the authenticated control channel before notifying', async () => {
     let attachRequests = 0
     let terminationRequests = 0
+    let transportTerminations = 0
     const server = createServer((socket) => {
+      answerBrokerProof(socket, 'a'.repeat(64))
       let buffer = ''
+      let isTransport = false
       socket.on('error', () => undefined)
       socket.on('data', (chunk) => {
         buffer += chunk.toString()
@@ -2318,6 +2321,11 @@ describePosix('TerminalSessionBroker resilience', () => {
           if (message.op === 'attach') {
             // Simulate a live but wedged ordinary data path.
             attachRequests += 1
+            isTransport = true
+          } else if (message.op === 'terminate-unavailable' && isTransport) {
+            // Queued on the verified data path for a frozen broker (LEV-391);
+            // never answered there, and never taken as the confirmation.
+            transportTerminations += 1
           } else if (message.op === 'terminate-unavailable') {
             terminationRequests += 1
             socket.write(`${JSON.stringify({
@@ -2337,7 +2345,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     writeFileSync(
       descriptorPath,
       JSON.stringify({
-        version: 1,
+        version: 2,
         port,
         token: 'a'.repeat(64),
         pid: process.pid,
@@ -2366,6 +2374,11 @@ describePosix('TerminalSessionBroker resilience', () => {
       await withTimeout(unavailable.promise)
       expect(attachRequests).toBe(1)
       expect(terminationRequests).toBe(1)
+      // A separate socket, so it may land after the control channel's answer.
+      await waitUntil(
+        () => transportTerminations === 1,
+        'the termination is also queued on the data transport',
+      )
       expect(unavailableCount).toBe(1)
       expect(exitCount).toBe(0)
       await sleep(100)
@@ -2386,6 +2399,7 @@ describePosix('TerminalSessionBroker resilience', () => {
 
     let terminationRequests = 0
     const recoveryServer = createServer((socket) => {
+      answerBrokerProof(socket, 'b'.repeat(64))
       let buffer = ''
       socket.on('error', () => undefined)
       socket.on('data', (chunk) => {
@@ -2415,7 +2429,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     writeFileSync(
       descriptorPath,
       JSON.stringify({
-        version: 1,
+        version: 2,
         port,
         token: 'b'.repeat(64),
         pid: process.pid,
@@ -2471,7 +2485,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     writeFileSync(
       descriptorPath,
       JSON.stringify({
-        version: 1,
+        version: 2,
         port,
         token: 'c'.repeat(64),
         // Deliberately alive and unrelated: the client must not signal it.
@@ -2581,6 +2595,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     let oversizedConnections = 0
     let terminationRequests = 0
     const server = createServer((socket) => {
+      answerBrokerProof(socket, 'a'.repeat(64))
       connections += 1
       let responded = false
       let buffer = ''
@@ -2622,7 +2637,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     const descriptorPath = getTerminalBrokerDescriptorPath(identity)
     writeFileSync(
       descriptorPath,
-      JSON.stringify({ version: 1, port, token: 'a'.repeat(64), pid: process.pid }),
+      JSON.stringify({ version: 2, port, token: 'a'.repeat(64), pid: process.pid }),
     )
     try {
       const unavailable = deferred<void>()
@@ -2651,7 +2666,10 @@ describePosix('TerminalSessionBroker resilience', () => {
     }
   })
 
-  test('termination timeout falls back to authenticated shutdown without signalling a stale descriptor pid', async () => {
+  // LEV-377: a broker-wide `shutdown` kills every group the broker owns,
+  // including healthy terminals beside the stuck one, so an unanswered
+  // termination is retried and then given up — never escalated.
+  test('an unanswered termination is given up, never escalated to a broker-wide shutdown or a pid signal', async () => {
     let oversizedConnections = 0
     let terminationRequests = 0
     let shutdownRequests = 0
@@ -2662,6 +2680,7 @@ describePosix('TerminalSessionBroker resilience', () => {
       { stdio: 'ignore' },
     )
     const server = createServer((socket) => {
+      answerBrokerProof(socket, 'a'.repeat(64))
       let responded = false
       let buffer = ''
       socket.on('error', () => undefined)
@@ -2718,7 +2737,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     writeFileSync(
       descriptorPath,
       JSON.stringify({
-        version: 1,
+        version: 2,
         port,
         token: 'a'.repeat(64),
         pid: brokerSentinel.pid,
@@ -2733,6 +2752,10 @@ describePosix('TerminalSessionBroker resilience', () => {
       const client = new TerminalSessionBrokerClient({
         identity,
         unavailableTerminationTimeoutMs: 100,
+        unavailableRecoveryBaseMs: 20,
+        unavailableRecoveryMaxMs: 40,
+        unavailableConfirmationGiveUpMs: 300,
+        unavailableConfirmationMinAttempts: 2,
       })
       client.attach('session-completed-race', {
         onData: () => undefined,
@@ -2763,14 +2786,15 @@ describePosix('TerminalSessionBroker resilience', () => {
         10_000,
       )
       expect(oversizedConnections).toBe(3)
-      expect(terminationRequests).toBe(2)
-      expect(shutdownRequests).toBe(1)
+      // The completed session was confirmed once; the stuck one was retried.
+      expect(terminationRequests).toBeGreaterThanOrEqual(3)
+      expect(shutdownRequests).toBe(0)
       expect(unavailableCount).toBe(1)
       expect(completedExitCount).toBe(1)
       expect(completedUnavailableCount).toBe(0)
-      // The renderer remains alive: only the authenticated server-side
-      // shutdown owns termination of the descriptor process.
+      // Neither the renderer nor the descriptor's pid was ever signalled.
       expect(() => process.kill(process.pid, 0)).not.toThrow()
+      expect(() => process.kill(brokerSentinel.pid as number, 0)).not.toThrow()
       await sleep(200)
       expect(unavailableCount).toBe(1)
     } finally {
@@ -2784,12 +2808,13 @@ describePosix('TerminalSessionBroker resilience', () => {
     }
   })
 
-  test('does not report unavailable when termination and authenticated shutdown both time out', async () => {
+  test('does not report unavailable while termination stays unconfirmed inside the window', async () => {
     let oversizedConnections = 0
     let terminationRequests = 0
     let shutdownRequests = 0
     const fallbackFailed = deferred<void>()
     const server = createServer((socket) => {
+      answerBrokerProof(socket, 'a'.repeat(64))
       let responded = false
       let buffer = ''
       socket.on('error', () => undefined)
@@ -2825,7 +2850,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     let client: TerminalSessionBrokerClient | undefined
     writeFileSync(
       descriptorPath,
-      JSON.stringify({ version: 1, port, token: 'a'.repeat(64), pid: process.pid }),
+      JSON.stringify({ version: 2, port, token: 'a'.repeat(64), pid: process.pid }),
     )
     try {
       let unavailableCount = 0
@@ -2837,7 +2862,7 @@ describePosix('TerminalSessionBroker resilience', () => {
         log: (_level, ...args) => {
           if (
             args[0] ===
-            '[TerminalBroker] Authenticated broker shutdown failed'
+            '[TerminalBroker] Session termination remains unconfirmed; retrying with backoff'
           ) {
             fallbackFailed.resolve()
           }
@@ -2854,13 +2879,12 @@ describePosix('TerminalSessionBroker resilience', () => {
       })
 
       await withTimeout(fallbackFailed.promise, 10_000)
-      // Let terminateUnavailableSessions finish its callback loop after the
-      // shutdown failure log that resolved fallbackFailed.
+      // Let the recovery round finish after the log that resolved it.
       await sleep(50)
 
       expect(oversizedConnections).toBe(3)
       expect(terminationRequests).toBe(1)
-      expect(shutdownRequests).toBe(1)
+      expect(shutdownRequests).toBe(0)
       expect(unavailableCount).toBe(0)
       expect(exitCount).toBe(0)
       // A stale descriptor PID must still never be used as a kill fallback.
@@ -2878,6 +2902,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     let shutdownRequests = 0
     const firstUnconfirmed = deferred<void>()
     const server = createServer((socket) => {
+      answerBrokerProof(socket, 'a'.repeat(64))
       let responded = false
       let buffer = ''
       socket.on('error', () => undefined)
@@ -2916,7 +2941,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     const descriptorPath = getTerminalBrokerDescriptorPath(identity)
     writeFileSync(
       descriptorPath,
-      JSON.stringify({ version: 1, port, token: 'a'.repeat(64), pid: process.pid }),
+      JSON.stringify({ version: 2, port, token: 'a'.repeat(64), pid: process.pid }),
     )
     let client: TerminalSessionBrokerClient | undefined
     try {
@@ -2952,7 +2977,7 @@ describePosix('TerminalSessionBroker resilience', () => {
 
       expect(oversizedConnections).toBe(3)
       expect(terminationRequests).toBe(2)
-      expect(shutdownRequests).toBe(1)
+      expect(shutdownRequests).toBe(0)
       expect(unavailableCount).toBe(1)
       await sleep(150)
       expect(terminationRequests).toBe(2)
@@ -2969,6 +2994,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     let shutdownRequests = 0
     const firstUnconfirmed = deferred<void>()
     const server = createServer((socket) => {
+      answerBrokerProof(socket, 'a'.repeat(64))
       let responded = false
       let buffer = ''
       socket.on('error', () => undefined)
@@ -2998,7 +3024,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     const descriptorPath = getTerminalBrokerDescriptorPath(identity)
     writeFileSync(
       descriptorPath,
-      JSON.stringify({ version: 1, port, token: 'a'.repeat(64), pid: process.pid }),
+      JSON.stringify({ version: 2, port, token: 'a'.repeat(64), pid: process.pid }),
     )
     let unavailableCount = 0
     const client = new TerminalSessionBrokerClient({
@@ -3030,7 +3056,7 @@ describePosix('TerminalSessionBroker resilience', () => {
       await sleep(300)
 
       expect(terminationRequests).toBe(1)
-      expect(shutdownRequests).toBe(1)
+      expect(shutdownRequests).toBe(0)
       expect(unavailableCount).toBe(0)
     } finally {
       client.detach()
@@ -3043,6 +3069,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     let terminationRequests = 0
     const firstUnconfirmed = deferred<void>()
     const server = createServer((socket) => {
+      answerBrokerProof(socket, 'a'.repeat(64))
       let responded = false
       let buffer = ''
       socket.on('error', () => undefined)
@@ -3078,7 +3105,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     const descriptorPath = getTerminalBrokerDescriptorPath(identity)
     writeFileSync(
       descriptorPath,
-      JSON.stringify({ version: 1, port, token: 'a'.repeat(64), pid: process.pid }),
+      JSON.stringify({ version: 2, port, token: 'a'.repeat(64), pid: process.pid }),
     )
     const unavailable = deferred<void>()
     const client = new TerminalSessionBrokerClient({
@@ -3119,6 +3146,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     const requestCounts = new Map<string, number>()
     let shutdownRequests = 0
     const server = createServer((socket) => {
+      answerBrokerProof(socket, 'a'.repeat(64))
       let responded = false
       let buffer = ''
       socket.on('error', () => undefined)
@@ -3158,7 +3186,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     const descriptorPath = getTerminalBrokerDescriptorPath(identity)
     writeFileSync(
       descriptorPath,
-      JSON.stringify({ version: 1, port, token: 'a'.repeat(64), pid: process.pid }),
+      JSON.stringify({ version: 2, port, token: 'a'.repeat(64), pid: process.pid }),
     )
     let client: TerminalSessionBrokerClient | undefined
     try {
@@ -3193,7 +3221,7 @@ describePosix('TerminalSessionBroker resilience', () => {
       await withTimeout(Promise.all([settledA.promise, settledB.promise]))
       expect(requestCounts.get('session-partial-a')).toBe(1)
       expect(requestCounts.get('session-partial-b')).toBe(2)
-      expect(shutdownRequests).toBe(1)
+      expect(shutdownRequests).toBe(0)
       expect(callbacksA).toBe(1)
       expect(callbacksB).toBe(1)
       await sleep(150)
@@ -3215,7 +3243,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     const descriptorPath = getTerminalBrokerDescriptorPath(identity)
     writeFileSync(
       descriptorPath,
-      JSON.stringify({ version: 1, port, token: 'a'.repeat(64), pid: process.pid }),
+      JSON.stringify({ version: 2, port, token: 'a'.repeat(64), pid: process.pid }),
     )
     const client = new TerminalSessionBrokerClient({
       identity,
@@ -3235,6 +3263,7 @@ describePosix('TerminalSessionBroker resilience', () => {
 
   test('shutdown rejects when ACK arrives but broker PID and descriptor remain live', async () => {
     const server = createServer((socket) => {
+      answerBrokerProof(socket, 'a'.repeat(64))
       let buffer = ''
       socket.on('error', () => undefined)
       socket.on('data', (chunk) => {
@@ -3253,7 +3282,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     const descriptorPath = getTerminalBrokerDescriptorPath(identity)
     writeFileSync(
       descriptorPath,
-      JSON.stringify({ version: 1, port, token: 'a'.repeat(64), pid: process.pid }),
+      JSON.stringify({ version: 2, port, token: 'a'.repeat(64), pid: process.pid }),
     )
     const client = new TerminalSessionBrokerClient({
       identity,
@@ -3280,6 +3309,7 @@ describePosix('TerminalSessionBroker resilience', () => {
       { stdio: 'ignore' },
     )
     const server = createServer((socket) => {
+      answerBrokerProof(socket, 'a'.repeat(64))
       let buffer = ''
       socket.on('error', () => undefined)
       socket.on('data', (chunk) => {
@@ -3307,7 +3337,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     writeFileSync(
       descriptorPath,
       JSON.stringify({
-        version: 1,
+        version: 2,
         port,
         token: 'a'.repeat(64),
         pid: brokerSentinel.pid,
@@ -3342,6 +3372,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     let oversizedConnections = 0
     let terminationRequests = 0
     const server = createServer((socket) => {
+      answerBrokerProof(socket, 'a'.repeat(64))
       connections += 1
       let responded = false
       let buffer = ''
@@ -3388,7 +3419,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     const descriptorPath = getTerminalBrokerDescriptorPath(identity)
     writeFileSync(
       descriptorPath,
-      JSON.stringify({ version: 1, port, token: 'a'.repeat(64), pid: process.pid }),
+      JSON.stringify({ version: 2, port, token: 'a'.repeat(64), pid: process.pid }),
     )
     try {
       const unavailable = deferred<void>()
@@ -3430,6 +3461,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     let oversizedConnections = 0
     let terminationRequests = 0
     const server = createServer((socket) => {
+      answerBrokerProof(socket, 'a'.repeat(64))
       connections += 1
       let responded = false
       let buffer = ''
@@ -3470,7 +3502,7 @@ describePosix('TerminalSessionBroker resilience', () => {
     const descriptorPath = getTerminalBrokerDescriptorPath(identity)
     writeFileSync(
       descriptorPath,
-      JSON.stringify({ version: 1, port, token: 'a'.repeat(64), pid: process.pid }),
+      JSON.stringify({ version: 2, port, token: 'a'.repeat(64), pid: process.pid }),
     )
     try {
       const unavailable = deferred<void>()
@@ -3503,6 +3535,7 @@ describePosix('TerminalSessionBroker resilience', () => {
   test('rejects permissive and symlinked broker descriptors before connecting', async () => {
     let connections = 0
     const server = createServer((socket) => {
+      answerBrokerProof(socket, 'a'.repeat(64))
       connections += 1
       socket.destroy()
     })
@@ -3532,7 +3565,7 @@ describePosix('TerminalSessionBroker resilience', () => {
       writeFileSync(
         permissivePath,
         JSON.stringify({
-          version: 1,
+          version: 2,
           port,
           token: 'a'.repeat(64),
           pid: process.pid,
@@ -3549,7 +3582,7 @@ describePosix('TerminalSessionBroker resilience', () => {
       writeFileSync(
         targetPath,
         JSON.stringify({
-          version: 1,
+          version: 2,
           port,
           token: 'b'.repeat(64),
           pid: process.pid,

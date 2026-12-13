@@ -1,3 +1,4 @@
+import { BROKER_PROOF_PREFIX } from './BrokerProof'
 import { TERMINAL_SESSION_OWNER_WATCHDOG_SOURCE } from './TerminalSessionOwnerWatchdogSource'
 import { TERMINAL_SESSION_GUARD_SOURCE } from './TerminalSessionGuardSource'
 import { TERMINAL_BROKER_PURE_SOURCE } from './broker-source/TerminalBrokerPureSource'
@@ -6,7 +7,9 @@ import { POSIX_PROCESS_SNAPSHOT_SOURCE } from './broker-source/PosixProcessSnaps
 import {
   gzipBase64,
   INFLATE_PROGRAM_SOURCE,
+  stripCommentLines,
 } from './broker-source/EmbeddedProgramSource'
+import { PROGRAM_PIPE_LOADER_SOURCE } from './broker-source/ProgramPipeLoaderSource'
 
 /**
  * Renderer-independent Node broker program.
@@ -24,12 +27,225 @@ import {
  *
  * The result is memoised, so the ~1 ms of compression is paid once per session
  * by the desktop runtime that actually spawns a broker.
+ *
+ * terminatedSessionIds: a terminate-unavailable for a session the broker does
+ * not know yet is remembered, and a later spawn of that id is refused. A
+ * renderer that gave up on a frozen broker has both the spawn and its
+ * termination queued in that broker's sockets, on different connections; when
+ * the broker resumes it may read them in either order, and the 'missing' it
+ * answered must stay true.
+ *
+ * spawnedUnderLease: that renderer may also have reloaded before the broker
+ * resumed, so its queued terminate-unavailable carries a lease that is no
+ * longer current. It is still honoured for a session spawned under that very
+ * lease (and for an id the broker has not seen, which only records the
+ * tombstone): it is the spawning renderer cleaning up its own spawn, not a
+ * stale renderer reaching into a session another one adopted. Without this a
+ * spawn read before the lease rotated would run with nobody to stop it, while
+ * a spawn read after it is refused by claimRendererLease as before.
  */
 let cachedBrokerSource: string | undefined
 
+/**
+ * Notes on the broker program, kept out of its template: a comment there
+ * ships inside the one argv string the program must fit (see
+ * broker-source-budget.test.ts). The program refers to them as "Note X".
+ *
+ * Note A: The inherited sentinel FD remains stable across reparenting and
+ * exec, unlike ppid/argv, and uniquely identifies this session even when a
+ * numeric PID/PGID is reused within the same lstart second. When it cannot
+ * be read at all, ownership falls back to the evidence that is available
+ * rather than staying unproven forever — an unproven owner is never
+ * signalled and never written off, which is how a detached child outlived
+ * the session that started it.
+ *
+ * Note B: sitecustomize/Node hooks cover ordinary intermediaries, but Python
+ * -S and native helpers can bypass language hooks. Every cooperative child
+ * still inherits this per-session environment marker, including after
+ * setsid/double-fork reparenting, so recover those roots from the process
+ * snapshot before signalling. A process that deliberately scrubs its
+ * environment is outside this local containment contract.
+ *
+ * Note C: A CLI can spawn a setsid/detached tool outside the wrapper's
+ * process group. Node-based agents inherit a tiny spawn hook that records
+ * PID birth identity synchronously; the ordinary ancestry snapshot covers
+ * other tools that remain attached. Do not emit exit/termination ACK until
+ * every tracked identity disappears. On POSIX, every ps/lsof here runs off
+ * the event loop (LEV-379).
+ *
+ * Note D: Only an authenticated command received AFTER this deadline was
+ * armed cancels it (see the connection handler below). The old renderer's
+ * socket can remain open until the timer boundary during true app exit;
+ * treating mere socket presence as a renewal would skip cleanup and fall
+ * back to the much longer clientless TTL.
+ *
+ * Note E: A short-lived intermediary can create a new session/process group
+ * and exit before the user stops the AI run. Sample the fresh ancestry a few
+ * times at startup so that ordinary immediate daemonization is recorded with
+ * a birth identity. This is bounded startup work, not a per-output or
+ * permanent polling loop.
+ *
+ * Note F: ACK is a child-close confirmation, not merely an indication that a
+ * kill signal was attempted. If a child failed to close by the hard
+ * deadline, close the current waiters without ACK but keep the broker and
+ * ownership records alive for a later authenticated retry.
+ *
+ * Note G: Both injected hooks serialize pid, startedAt, startedAtLower,
+ * active in that order. If the final append is torn, recover the reusable-
+ * PID-safe identity from the prefix and conservatively treat it as active
+ * unless a complete 'active:false' field is already present.
+ *
+ * Note H: Modern renderers share one broker-lineage owner and use a
+ * persisted monotonic generation. Permit a one-way migration from older
+ * bundles whose owner was random, but once the canonical owner is active no
+ * late unseen legacy owner may reclaim the broker.
+ *
+ * Note I: An old renderer socket may remain authenticated after a
+ * replacement. Authentication proves only the vault broker secret; the
+ * monotonic renderer lease is what prevents its delayed input/stop/resize
+ * from controlling the newly adopted session.
+ *
+ * Note J: Preserve the ancestry as it existed when ps took the snapshot. By
+ * the time this async callback runs, a short-lived intermediary may already
+ * have exited and its detached child may be reparented.
+ *
+ * Note K: fd 3 is a pipe the broker holds for as long as the session's guard
+ * lives (Note T). The PTY wrapper blocks a tiny watchdog on it; a broker
+ * crash/SIGKILL closes the parent end in the kernel and the watchdog tears
+ * down its own process group without trusting a reusable PID.
+ *
+ * Note L: The first waiter may already have triggered the ACK fan-out and
+ * server.close(). Existing authenticated sockets can still deliver a
+ * shutdown request in that window, so acknowledge it immediately.
+ *
+ * Note M: JSON escaping can expand control-char-heavy replay up to 6x, so
+ * the raw replay cap alone cannot keep the serialized frame under the
+ * client's frame limit. Trim from the head: the newest tail redraws the TUI.
+ * The first pass assumes worst-case 6-byte escapes; the fallback drops one
+ * raw char per excess byte, which always fits on the next pass.
+ *
+ * Note N: A broken tracking file must not hold a completed terminal and
+ * broker forever. Parsed identities remain in ownedPids and are still
+ * reaped; only the unusable channel is abandoned after bounded retries.
+ *
+ * Note O: The Node hook appends to the owner record without creating it
+ * (O_WRONLY | O_APPEND, like the Python hook). A child can close after the
+ * broker removed the record at the end of the session; appendFileSync then
+ * created the file again, readable by everyone, and the owner watchdog,
+ * which trusts only private files, never declared the session clean
+ * (LEV-378).
+ *
+ * Note P: Shutdown is idempotent across renderer generations. Every
+ * authenticated client receives the same completion ACK after all live
+ * children close; a second request must not sit until its local timeout.
+ *
+ * Note Q: POSIX ENOENT and similar launch failures are emitted
+ * asynchronously rather than thrown from cp.spawn(). Install an error
+ * listener before inspecting pid so a failed pending spawn cannot crash the
+ * broker.
+ *
+ * Note R: The wrapper sentinel can arrive after ChildProcess.exit but before
+ * stdio close. Recompute after the final stderr drain so non-zero CLI
+ * outcomes cannot be frozen as a successful root exit.
+ *
+ * Note S: Tree-snapshot entries are consumed immediately, before PID reuse
+ * is realistic. Hook-file entries can outlive their parent, so validate
+ * their process birth time before signalling a numeric PID.
+ *
+ * Note T: When the guard exits, the broker closes its end of fd 3, so the
+ * watchdog of Note K tears down the terminal's process group. A guard can be
+ * gone before it stopped its terminal: the broker kills one that has not
+ * finished a force stop within 250ms, such as one still starting up or still
+ * in its synchronous ps. If the broker had not seen the terminal's processes
+ * yet either, the watchdog used to wait on fd 3 for the broker's lifetime
+ * and, holding fd 3, kept the guard's streams from closing, so the session
+ * never finished (LEV-380). Its own live process group is all it kills, and
+ * anything still in that group belongs to the terminal. The control pipe
+ * (fd 4) is closed too: on Linux the terminal can inherit it as well. So a
+ * detached process holding either no longer keeps the session open; like any
+ * process the broker never recorded (Note C), it is not waited for. The
+ * guard's exit itself only finishes the session: the guard owns target-tree
+ * cleanup, and numeric group signalling from the broker would race guard-PID
+ * reuse after the OS reports exit.
+ *
+ * Note U: A renderer may ask to terminate an unavailable session twice, on
+ * its data and its control connection (LEV-391). The session keeps whether
+ * the first request interrupted it, so every answer, also one after
+ * completion, agrees: a transport failure never turns into a normal stop.
+ * A user stop already in progress keeps its normal stopped outcome;
+ * otherwise the transport failure owns the forced termination and the
+ * renderer surfaces it as interrupted.
+ *
+ * Note V: Activating a renderer lease cancels the exit grace: a renderer is
+ * adopting the sessions. A pending-termination retry activates with
+ * keepShutdown, because the window that armed the grace may be closing.
+ *
+ * Note W: A renderer can vanish without its exit grace arriving: the broker
+ * was frozen, and the frame was still queued behind other writes when the
+ * window closed (LEV-397). So when the last connection attached to a live
+ * session under the current lease closes, the broker arms the same grace
+ * itself. A renderer that is still there reconnects and attaches, which
+ * cancels it, as does a new renderer's lease activation. A connection from
+ * an older lease never arms it: its renderer is already replaced. Nor does
+ * it keep the grace from arming when the current renderer's connection
+ * closes first. A connection takes the lease of the last
+ * frame it carried under the current lease, so a client that rotates its
+ * lease in place (a hot reload adopting it) activates it on its data
+ * connection. A stale
+ * schedule request is acknowledged so an old renderer can finish tearing
+ * down, but never re-arms the current renderer's deadline.
+ *
+ * Note X: Renderer clients destroy their socket when a frame exceeds 1MB;
+ * keep the serialized 'attached' frame well under that with headroom for
+ * interleaved data frames and the envelope.
+ *
+ * Note Y: A numeric PID can be reused, so nothing short of proof counts as a
+ * process having exited or as ours to signal. EPERM/EACCES from kill(0)
+ * proves the PID exists but cannot be inspected or signalled: unknown, never
+ * exit. A ps snapshot that omits a PID kill(0) just proved alive is unknown
+ * too. A torn owner record cannot authorize signalling, so only that
+ * untrusted identity is dropped and the session fails closed instead of
+ * hanging. A parse failure is null, so pidOwnershipState keeps shutdown
+ * unconfirmed. On Windows the ChildProcess fallback must not bypass the
+ * birth-time check: the PID may already belong to another process.
+ *
+ * Note Z: Windows caps a command line at 32,767 characters, too short for
+ * the guard and watchdog as `-e` arguments. There they get a short loader and
+ * read the program from an extra pipe (fd 4 for the guard, after its control
+ * pipe on fd 3; fd 3 for the watchdog). See ProgramPipeLoaderSource.
+ *
+ * Note AA: A Windows terminal runs in the ConPTY host (ConPtyHostSource),
+ * which has no tty for stty and reads keys and resizes as frames on its own
+ * stdio 3 (ConPtyControlFrames). The spawn request says so with controlPipe;
+ * the broker then sends sizes to the guard as RESIZE lines on the guard's
+ * control pipe, and the guard frames both onto the host's stdio 3.
+ *
+ * LEV-379: ps and lsof answer in seconds on a busy Mac, longer right after
+ * wake, and the broker serves every terminal from one event loop. So when a
+ * session ends or is force-stopped, the evidence a decision about its
+ * processes needs is gathered off that loop first (gatherOwnershipEvidence:
+ * one ps snapshot through execFile, then each recorded process's sentinel
+ * descriptor through probeSentinelStateAsync), and the existing synchronous
+ * decisions run over it (pidOwnershipState takes the gathered probes).
+ * Without a snapshot, the confirmation retries later instead of falling back
+ * to a blocking ps. Windows keeps the synchronous path.
+ *
+ * Each gather runs at most four lsof at a time, and a session asks for one
+ * signal at a time (signalTreeSoon). A recorded process the gather did not
+ * probe counts as unknown until the next round, never as a blocking lsof.
+ * When ps keeps failing (three rounds in a row), a session still finishes
+ * once kill(0) finds every recorded process gone (ownedGoneWithoutSnapshot); nothing is signalled on
+ * that evidence alone. A probe can be as old as the slowest lsof of its
+ * round (up to the 30 s bound) when it is used: macOS hands out PIDs in
+ * sequence, so a reuse inside that window is not a practical risk, and the
+ * birth window is still checked against the round's snapshot.
+ * Without a snapshot nothing is signalled, as before: ownership is unknown,
+ * and the root may be the session guard in the middle of its own cleanup.
+ */
+
 export function buildTerminalBrokerSource(): string {
   if (cachedBrokerSource !== undefined) return cachedBrokerSource
-  cachedBrokerSource = String.raw`
+  cachedBrokerSource = stripCommentLines(String.raw`
 'use strict';
 const net = require('net');
 const fs = require('fs');
@@ -39,24 +255,26 @@ const path = require('path');
 ${TERMINAL_BROKER_PURE_SOURCE}
 ${POSIX_PROCESS_SNAPSHOT_SOURCE}
 ${INFLATE_PROGRAM_SOURCE}
-// Carried compressed: as plain string literals these two cost ~46KB of the
-// 131_072-byte Linux limit on a single argv string. See EmbeddedProgramSource.
+${PROGRAM_PIPE_LOADER_SOURCE}
+// Carried compressed. See EmbeddedProgramSource.
 const ownerWatchdogProgram = inflateProgram(${JSON.stringify(gzipBase64(TERMINAL_SESSION_OWNER_WATCHDOG_SOURCE))});
 const sessionGuardProgram = inflateProgram(${JSON.stringify(gzipBase64(TERMINAL_SESSION_GUARD_SOURCE))});
 const descriptorPath = process.env.TASKCHUTE_BROKER_DESCRIPTOR;
 const token = process.env.TASKCHUTE_BROKER_TOKEN;
 const idleTtlMs = Number(process.env.TASKCHUTE_BROKER_TTL_MS || 1800000);
+const exitGraceMs = Number(process.env.TASKCHUTE_BROKER_EXIT_GRACE_MS) || 60000;
 const replayLimit = 200 * 1024;
 const frameLimit = 1024 * 1024;
-// Renderer clients destroy their socket when a frame exceeds 1MB; keep the
-// serialized 'attached' frame well under that with headroom for interleaved
-// data frames and the envelope.
+// Note X (buildTerminalBrokerSource).
 const attachedFrameBudget = 700 * 1024;
 const clientBufferLimit = 4 * 1024 * 1024;
 const stuckMsRaw = Number(process.env.TASKCHUTE_BROKER_STUCK_MS);
 const stuckClientMs = Number.isFinite(stuckMsRaw) && stuckMsRaw > 0 ? stuckMsRaw : 5000;
 // Test hook: lets tests observe resize batching without a real terminal.
 const sttyPath = process.env.TASKCHUTE_BROKER_STTY || '/bin/stty';
+// Test hook: a ps as slow as a busy Mac's.
+const psPath = process.env.TASKCHUTE_BROKER_TEST_PS || '/bin/ps';
+const posixPs = process.platform === 'darwin' || process.platform === 'linux';
 const ownerSetupFailureForTest =
   process.env.TASKCHUTE_BROKER_TEST_OWNER_SETUP_FAILURE || '';
 const stopGraceMs = 1500;
@@ -80,6 +298,7 @@ let ownerPythonHookReady = false;
 const marker = '__TASKCHUTE_AI_EXIT__';
 if (!descriptorPath || !/^[a-f0-9]{64}$/.test(token || '')) process.exit(64);
 const sessions = new Map();
+const terminatedSessionIds = new Set();
 const clients = new Set();
 let ownerWatchdog = null;
 let ownerWatchdogReady = false;
@@ -105,6 +324,21 @@ function cancelDeferredShutdown() {
   if (!deferredShutdownTimer) return;
   global.clearTimeout(deferredShutdownTimer);
   deferredShutdownTimer = null;
+}
+function armDeferredShutdown(graceMs) {
+  cancelDeferredShutdown();
+  deferredShutdownTimer = global.setTimeout(() => {
+    deferredShutdownTimer = null;
+    // Note D (buildTerminalBrokerSource).
+    for (const active of sessions.values()) {
+      if (!active.completed) {
+        active.stopRequested = true;
+        requestGuardStop(active, true);
+      }
+    }
+    shutdown(false);
+  }, graceMs);
+  deferredShutdownTimer.unref();
 }
 function rendererLeaseOf(message) {
   const token = (
@@ -132,6 +366,14 @@ function rendererLeaseOf(message) {
   }
   return { token, ownerId, generation };
 }
+function leaseKey(lease) {
+  return lease ? lease.ownerId + ' ' + lease.generation + ' ' + lease.token : '';
+}
+function spawnedUnderLease(id, message) {
+  const key = leaseKey(rendererLeaseOf(message));
+  const session = sessions.get(id);
+  return key !== '' && (!session || session.spawnLease === key);
+}
 function rendererLeaseIsCurrent(message) {
   const lease = rendererLeaseOf(message);
   if (!activeRendererLease) return true;
@@ -158,10 +400,7 @@ function claimRendererLease(message) {
     activeRendererLease = lease;
     return true;
   }
-  // Modern renderers share one broker-lineage owner and use a persisted
-  // monotonic generation. Permit a one-way migration from older bundles
-  // whose owner was random, but once the canonical owner is active no late
-  // unseen legacy owner may reclaim the broker.
+  // Note H (buildTerminalBrokerSource).
   if (
     activeRendererLease.ownerId === canonicalRendererLeaseOwnerId &&
     lease.ownerId !== canonicalRendererLeaseOwnerId
@@ -222,16 +461,22 @@ function startOwnerWatchdog(onReady) {
     TASKCHUTE_OWNER_WATCH_PYTHON: ownerPythonHookDir,
   });
   try {
+    // Note Z (buildTerminalBrokerSource).
+    const piped = process.platform === 'win32';
     ownerWatchdog = cp.spawn(
       process.execPath,
-      ['-e', ownerWatchdogProgram],
+      ['-e', piped ? programPipeLoader(3) : ownerWatchdogProgram],
       {
         detached: true,
         windowsHide: true,
         env: watchdogEnv,
-        stdio: ['pipe', 'pipe', 'ignore'],
+        stdio: piped ? ['pipe', 'pipe', 'ignore', 'pipe'] : ['pipe', 'pipe', 'ignore'],
       },
     );
+    if (piped && ownerWatchdog.stdio[3]) {
+      ownerWatchdog.stdio[3].on('error', () => {});
+      ownerWatchdog.stdio[3].end(ownerWatchdogProgram);
+    }
   } catch (_) {
     process.exit(66);
     return;
@@ -369,6 +614,14 @@ function broadcast(session, value) {
     if (!sendRaw(socket, frame)) markPressured(session, socket);
   }
 }
+function isExecutableFile(candidate) {
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return fs.statSync(candidate).isFile();
+  } catch (_) {
+    return false;
+  }
+}
 function pidLivenessState(pid) {
   if (!Number.isInteger(pid) || pid < 1) return 'dead';
   try {
@@ -376,8 +629,7 @@ function pidLivenessState(pid) {
     return 'alive';
   } catch (error) {
     if (error && error.code === 'ESRCH') return 'dead';
-    // EPERM/EACCES proves that the numeric PID exists but cannot safely be
-    // inspected or signalled by this broker. Never mistake that for exit.
+    // Note Y (buildTerminalBrokerSource).
     return 'unknown';
   }
 }
@@ -453,10 +705,7 @@ function applyOwnerRecord(session, record) {
   return true;
 }
 function applyPartialOwnerRecord(session, text) {
-  // Both injected hooks serialize pid, startedAt, startedAtLower, active in
-  // that order. If the final append is torn, recover the reusable-PID-safe
-  // identity from the prefix and conservatively treat it as active unless a
-  // complete 'active:false' field is already present.
+  // Note G (buildTerminalBrokerSource).
   const match = String(text).match(
     /^\s*\{\s*"pid"\s*:\s*(\d+)\s*,\s*"startedAt"\s*:\s*(\d+)(?:\s*,\s*"startedAtLower"\s*:\s*(\d+))?/,
   );
@@ -481,9 +730,7 @@ function markOwnerTrackingFailure(session, corruption) {
   if (corruption) session.ownerTrackingCorrupt = true;
   session.ownerTrackingFailures += 1;
   if (session.ownerTrackingFailures >= ownerTrackingFailureLimit) {
-    // A broken tracking file must not hold a completed terminal and broker
-    // forever. Parsed identities remain in ownedPids and are still reaped;
-    // only the unusable channel is abandoned after bounded retries.
+    // Note N (buildTerminalBrokerSource).
     session.ownerTrackingAbandoned = true;
     session.ownerTrackingUnknown = false;
     session.ownerPidReadPending = false;
@@ -491,9 +738,7 @@ function markOwnerTrackingFailure(session, corruption) {
     session.ownershipTrackingFailed = true;
     for (const [pid, identity] of session.ownedPids.entries()) {
       if (identity && identity.kind === 'unknown') {
-        // A torn record cannot authorize signalling a reusable numeric PID.
-        // Drop only that untrusted identity so the session can fail closed
-        // instead of hanging forever.
+        // Note Y (buildTerminalBrokerSource).
         session.ownedPids.delete(pid);
       }
     }
@@ -612,7 +857,7 @@ function readPosixProcessSnapshot() {
   if (process.platform !== 'darwin' && process.platform !== 'linux') return null;
   try {
     return parsePosixProcessSnapshot(
-      cp.execFileSync('/bin/ps', posixSnapshotPsArgs(process.platform), posixSnapshotPsOptions(process.env)),
+      cp.execFileSync(psPath, posixSnapshotPsArgs(process.platform), posixSnapshotPsOptions(process.env)),
     );
   } catch (_) { return null; }
 }
@@ -622,7 +867,7 @@ function readPosixProcessSnapshotAsync(callback) {
     return;
   }
   try {
-    cp.execFile('/bin/ps', posixSnapshotPsArgs(process.platform), posixSnapshotPsOptions(process.env), (error, stdout) => {
+    cp.execFile(psPath, posixSnapshotPsArgs(process.platform), posixSnapshotPsOptions(process.env), (error, stdout) => {
       if (error || typeof stdout !== 'string') {
         callback(null);
         return;
@@ -632,14 +877,12 @@ function readPosixProcessSnapshotAsync(callback) {
   } catch (_) { callback(null); }
 }
 ${OWNER_SENTINEL_PROBE_SOURCE}
-function pidOwnershipState(pid, identity, snapshot) {
+function pidOwnershipState(pid, identity, snapshot, probes) {
   const liveness = pidLivenessState(pid);
   if (liveness === 'dead') return 'dead';
   if (liveness === 'unknown') return 'unknown';
   if (identity && identity.kind === 'unknown') return 'unknown';
-  // Tree-snapshot entries are consumed immediately, before PID reuse is
-  // realistic. Hook-file entries can outlive their parent, so validate their
-  // process birth time before signalling a numeric PID.
+  // Note S (buildTerminalBrokerSource).
   if (
     !identity ||
     !Number.isFinite(identity.lower) ||
@@ -661,17 +904,18 @@ function pidOwnershipState(pid, identity, snapshot) {
       actualStart = Date.parse(value);
     } else if (snapshot) {
       entry = snapshot.get(pid);
-      // kill(0) already proved the numeric PID still exists. A transient ps
-      // omission is therefore unknown, never proof of process exit.
+      // Note Y (buildTerminalBrokerSource).
       if (!entry) return 'unknown';
       actualStart = entry.startedAt;
     } else {
       const value = cp.execFileSync(
-        '/bin/ps',
+        psPath,
         ['-p', String(pid), '-o', 'lstart='],
         {
           encoding: 'utf8',
           maxBuffer: 4096,
+          timeout: posixProbeTimeoutMs(),
+          killSignal: 'SIGKILL',
           env: Object.assign({}, process.env, { LC_ALL: 'C', LANG: 'C' }),
         },
       ).trim();
@@ -696,14 +940,9 @@ function pidOwnershipState(pid, identity, snapshot) {
       process.platform !== 'win32' &&
       identity.kind === 'process'
     ) {
-      // The inherited sentinel FD remains stable across reparenting and exec,
-      // unlike ppid/argv, and uniquely identifies this session even when a
-      // numeric PID/PGID is reused within the same lstart second. When it
-      // cannot be read at all, ownership falls back to the evidence that is
-      // available rather than staying unproven forever — an unproven owner is
-      // never signalled and never written off, which is how a detached child
-      // outlived the session that started it.
-      const sentinel = probeSentinelState(pid, identity);
+      // Note A (buildTerminalBrokerSource).
+      if (probes && !probes.has(pid)) return 'unknown';
+      const sentinel = probes ? probes.get(pid) : probeSentinelState(pid, identity);
       if (sentinel === 'unreadable' || sentinel === 'unknown') {
         if (resolveUnprovenSentinel(identity, entry) !== 'match') {
           return 'mismatch';
@@ -745,7 +984,7 @@ function captureSnapshotDescendants(session, snapshot) {
     }
   }
 }
-function scanOwnedPids(session, providedSnapshot) {
+function scanOwnedPids(session, providedSnapshot, probes) {
   readOwnerPidRecords(session);
   if (
     (process.platform !== 'darwin' && process.platform !== 'linux')
@@ -766,12 +1005,7 @@ function scanOwnedPids(session, providedSnapshot) {
   }
   const roots = [];
   const ownerMarker = ownerPidFileEnvName + '=' + session.ownerPidFile;
-  // sitecustomize/Node hooks cover ordinary intermediaries, but Python -S
-  // and native helpers can bypass language hooks. Every cooperative child
-  // still inherits this per-session environment marker, including after
-  // setsid/double-fork reparenting, so recover those roots from the process
-  // snapshot before signalling. A process that deliberately scrubs its
-  // environment is outside this local containment contract.
+  // Note B (buildTerminalBrokerSource).
   for (const [pid, entry] of snapshot.entries()) {
     if (
       pid === process.pid ||
@@ -789,7 +1023,7 @@ function scanOwnedPids(session, providedSnapshot) {
     if (!session.ownedPids.has(pid)) session.ownedPids.set(pid, identity);
   }
   for (const [ownedPid, identity] of Array.from(session.ownedPids.entries())) {
-    const ownership = pidOwnershipState(ownedPid, identity, snapshot);
+    const ownership = pidOwnershipState(ownedPid, identity, snapshot, probes);
     if (ownership === 'match') roots.push(ownedPid);
     else if (ownership === 'dead' || ownership === 'mismatch') {
       session.ownedPids.delete(ownedPid);
@@ -806,8 +1040,7 @@ function scanOwnedPids(session, providedSnapshot) {
     const pid = entry && entry.pid;
     if (!pid || seen.has(pid)) continue;
     seen.add(pid);
-    // A parse failure is represented as null. pidOwnershipState then keeps
-    // shutdown unconfirmed instead of trusting a reusable numeric PID.
+    // Note Y (buildTerminalBrokerSource).
     const existing = session.ownedPids.get(pid);
     if (!existing || existing.kind === 'snapshot') {
       session.ownedPids.set(pid, posixSnapshotIdentity(entry));
@@ -816,40 +1049,100 @@ function scanOwnedPids(session, providedSnapshot) {
     if (nested) pending.push.apply(pending, nested);
   }
 }
+// LEV-379: see buildTerminalBrokerSource.
+function probeSentinelStateAsync(pid, identity, callback) {
+  const fd = identity && identity.sentinelFd;
+  if (
+    process.platform !== 'darwin' ||
+    !Number.isInteger(fd) ||
+    !identity.sentinelPath ||
+    process.env.TASKCHUTE_OWNER_SENTINEL_TEST_UNREADABLE === '1'
+  ) {
+    callback(probeSentinelState(pid, identity));
+    return;
+  }
+  try {
+    cp.execFile(sentinelLsofPath(), sentinelLsofArgs(pid, fd), sentinelLsofOptions(),
+      (error, stdout) => callback(sentinelStateFrom(identity, sentinelLsofReading(error, stdout))));
+  } catch (_) { callback('unreadable'); }
+}
+function gatherOwnershipEvidence(session, callback, takenSnapshot) {
+  let called = false;
+  const done = evidence => {
+    if (!called) { called = true; callback(evidence); }
+  };
+  const withSnapshot = snapshot => {
+    if (!snapshot || session.completed) return done(null);
+    const probes = new Map();
+    const pending = [];
+    try {
+      readOwnerPidRecords(session);
+      for (const [pid, identity] of session.ownedPids.entries()) {
+        if (identity && identity.kind === 'process' && snapshot.has(pid)) {
+          pending.push([pid, identity]);
+        }
+      }
+    } catch (_) { return done(null); }
+    let remaining = pending.length;
+    if (remaining === 0) return done({ snapshot, probes });
+    const next = () => {
+      const item = pending.shift();
+      if (!item) return;
+      probeSentinelStateAsync(item[0], item[1], state => {
+        probes.set(item[0], state);
+        if (--remaining === 0) done({ snapshot, probes });
+        else next();
+      });
+    };
+    for (let i = 0; i < 4; i += 1) next();
+  };
+  if (takenSnapshot) withSnapshot(takenSnapshot);
+  else readPosixProcessSnapshotAsync(withSnapshot);
+}
+function settleOwnershipBurst(session) {
+  session.ownershipBurstPending = Math.max(0, session.ownershipBurstPending - 1);
+}
+function ownedGoneWithoutSnapshot(session) {
+  readOwnerPidRecords(session);
+  if (
+    session.ownershipBurstPending > 0 ||
+    session.ownerTrackingUnknown ||
+    session.ownerPidReadPending
+  ) return false;
+  const rootPid = session.child && session.child.pid;
+  for (const pid of Array.from(session.ownedPids.keys())) {
+    if (pid === rootPid && session.rootExited) continue;
+    if (pidLivenessState(pid) !== 'dead') return false;
+    session.ownedPids.delete(pid);
+  }
+  return true;
+}
 function scheduleInitialOwnershipBurst(session) {
-  // A short-lived intermediary can create a new session/process group and
-  // exit before the user stops the AI run. Sample the fresh ancestry a few
-  // times at startup so that ordinary immediate daemonization is recorded
-  // with a birth identity. This is bounded startup work, not a per-output or
-  // permanent polling loop.
+  // Note E (buildTerminalBrokerSource).
   const delays = [10, 40];
   session.ownershipBurstPending += delays.length;
   for (const delay of delays) {
     const timer = global.setTimeout(() => {
       if (session.completed || !sessions.has(session.id)) {
-        session.ownershipBurstPending = Math.max(
-          0,
-          session.ownershipBurstPending - 1,
-        );
+        settleOwnershipBurst(session);
         return;
       }
       const consumeSnapshot = snapshot => {
+        let handedOff = false;
         try {
-          if (
-            !snapshot ||
-            session.completed ||
-            !sessions.has(session.id)
-          ) return;
-          // Preserve the ancestry as it existed when ps took the snapshot.
-          // By the time this async callback runs, a short-lived intermediary
-          // may already have exited and its detached child may be reparented.
+          if (!snapshot || session.completed || !sessions.has(session.id)) return;
+          // Note J (buildTerminalBrokerSource).
           captureSnapshotDescendants(session, snapshot);
-          scanOwnedPids(session, snapshot);
+          handedOff = true;
+          gatherOwnershipEvidence(session, evidence => {
+            try {
+              if (evidence && !session.completed && sessions.has(session.id)) {
+                scanOwnedPids(session, evidence.snapshot, evidence.probes);
+              }
+            } finally { settleOwnershipBurst(session); }
+          }, snapshot);
         } finally {
-          session.ownershipBurstPending = Math.max(
-            0,
-            session.ownershipBurstPending - 1,
-          );
+          if (!handedOff) settleOwnershipBurst(session);
         }
       };
       readPosixProcessSnapshotAsync(consumeSnapshot);
@@ -933,7 +1226,8 @@ function writeOwnerHook() {
     "  if (!file) return child;",
     "  const startedAt = Number.isFinite(startedAfter) ? startedAfter : Date.now();",
     "  const startedAtLower = Number.isFinite(startedBefore) ? startedBefore : startedAt;",
-    "  const append = active => { try { fs.appendFileSync(file, JSON.stringify({ pid: child.pid, startedAt, startedAtLower, active, kind: 'process', parentPid: process.pid, processGroup, commandHint: hint, sentinelFd: sentinel && sentinel.sentinelFd, sentinelPath: sentinel && sentinel.sentinelPath }) + '\\n'); } catch (_) {} };",
+    // Note O (buildTerminalBrokerSource).
+    "  const append = active => { let fd; try { fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND); fs.writeSync(fd, JSON.stringify({ pid: child.pid, startedAt, startedAtLower, active, kind: 'process', parentPid: process.pid, processGroup, commandHint: hint, sentinelFd: sentinel && sentinel.sentinelFd, sentinelPath: sentinel && sentinel.sentinelPath }) + '\\n'); } catch (_) {} finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch (_) {} } } };",
     "  append(true);",
     "  child.once('close', () => append(false));",
     "  return child;",
@@ -1075,14 +1369,14 @@ function runWindowsTaskkill(pid, force) {
     return true;
   } catch (_) { return false; }
 }
-function signalTree(session, signal, providedSnapshot) {
+function signalTree(session, signal, providedSnapshot, probes) {
   const pid = session.child && session.child.pid;
   if (session.completed) return;
   const snapshot = providedSnapshot || readPosixProcessSnapshot();
-  scanOwnedPids(session, snapshot);
+  scanOwnedPids(session, snapshot, probes);
   if (pid && !session.rootExited) {
     const rootIdentity = session.ownedPids.get(pid);
-    const rootOwnership = pidOwnershipState(pid, rootIdentity, snapshot);
+    const rootOwnership = pidOwnershipState(pid, rootIdentity, snapshot, probes);
     if (
       rootOwnership === 'dead' ||
       rootOwnership === 'mismatch'
@@ -1090,8 +1384,7 @@ function signalTree(session, signal, providedSnapshot) {
       session.ownedPids.delete(pid);
     } else if (rootOwnership === 'match') {
       if (process.platform === 'win32') {
-        // Do not let the ChildProcess fallback bypass birth-time validation:
-        // on Windows the numeric PID may already belong to another process.
+        // Note Y (buildTerminalBrokerSource).
         if (
         !runWindowsTaskkill(pid, signal === 'SIGKILL')
         ) {
@@ -1105,7 +1398,7 @@ function signalTree(session, signal, providedSnapshot) {
   }
   for (const [ownedPid, identity] of Array.from(session.ownedPids.entries())) {
     if (ownedPid === process.pid || ownedPid === pid) continue;
-    const ownership = pidOwnershipState(ownedPid, identity, snapshot);
+    const ownership = pidOwnershipState(ownedPid, identity, snapshot, probes);
     if (ownership === 'dead' || ownership === 'mismatch') {
       session.ownedPids.delete(ownedPid);
       continue;
@@ -1124,6 +1417,22 @@ function signalTree(session, signal, providedSnapshot) {
     }
   }
 }
+// LEV-379: see buildTerminalBrokerSource.
+function signalTreeSoon(session, signal) {
+  if (session.completed || session.finishing) return;
+  if (!posixPs) return signalTree(session, signal);
+  if (session.signalSoon) {
+    if (signal === 'SIGKILL') session.signalSoon = signal;
+    return;
+  }
+  session.signalSoon = signal;
+  gatherOwnershipEvidence(session, evidence => {
+    const pending = session.signalSoon;
+    session.signalSoon = null;
+    if (!evidence || session.completed || session.finishing) return;
+    signalTree(session, pending, evidence.snapshot, evidence.probes);
+  });
+}
 function requestGuardStop(session, force) {
   if (!session || session.completed) return;
   let delivered = false;
@@ -1135,7 +1444,7 @@ function requestGuardStop(session, force) {
     } catch (_) {}
   }
   if (!delivered) {
-    signalTree(session, force ? 'SIGKILL' : 'SIGTERM');
+    signalTreeSoon(session, force ? 'SIGKILL' : 'SIGTERM');
     return;
   }
   if (force) {
@@ -1144,14 +1453,15 @@ function requestGuardStop(session, force) {
     if (session.forceKillTimer) return;
     session.forceKillTimer = global.setTimeout(() => {
       session.forceKillTimer = null;
-      signalTree(session, 'SIGKILL');
+      signalTreeSoon(session, 'SIGKILL');
     }, 250);
     session.forceKillTimer.unref();
   }
 }
-function ownedProcessesStatus(session) {
-  const snapshot = readPosixProcessSnapshot();
-  scanOwnedPids(session, snapshot);
+function ownedProcessesStatus(session, evidence) {
+  const snapshot = evidence ? evidence.snapshot : readPosixProcessSnapshot();
+  const probes = evidence ? evidence.probes : undefined;
+  scanOwnedPids(session, snapshot, probes);
   if (
     session.ownershipBurstPending > 0 ||
     session.ownerTrackingUnknown ||
@@ -1162,7 +1472,7 @@ function ownedProcessesStatus(session) {
   const rootPid = session.child && session.child.pid;
   for (const [pid, identity] of Array.from(session.ownedPids.entries())) {
     if (pid === rootPid && session.rootExited) continue;
-    const ownership = pidOwnershipState(pid, identity, snapshot);
+    const ownership = pidOwnershipState(pid, identity, snapshot, probes);
     if (ownership === 'match' || ownership === 'unknown') {
       return { gone: false, snapshot };
     }
@@ -1236,41 +1546,54 @@ function finish(session, code, signal, streamsClosed) {
   if (streamsClosed) {
     session.childClosed = true;
     consumeStderr(session, '', true);
-    // The wrapper sentinel can arrive after ChildProcess.exit but before
-    // stdio close. Recompute after the final stderr drain so non-zero CLI
-    // outcomes cannot be frozen as a successful root exit.
+    // Note R (buildTerminalBrokerSource).
     session.outcome = outcomeFor(session, code, signal);
   }
   if (session.finishing) return;
   session.finishing = true;
   session.rootExited = true;
   session.outcome = outcomeFor(session, code, signal);
-  // A CLI can spawn a setsid/detached tool outside the wrapper's process
-  // group. Node-based agents inherit a tiny spawn hook that records PID birth
-  // identity synchronously; the ordinary ancestry snapshot covers other
-  // tools that remain attached. Do not emit exit/termination ACK until every
-  // tracked identity disappears.
-  scanOwnedPids(session);
-  signalTree(session, 'SIGKILL');
+  // Note C (buildTerminalBrokerSource).
   session.ownershipRetryDelay = 20;
-  const awaitOwnedExit = () => {
-    const status = ownedProcessesStatus(session);
-    if (status.gone && session.childClosed) {
-      finalizeSession(session);
-      return;
-    }
-    signalTree(session, 'SIGKILL', status.snapshot);
+  const retryLater = () => {
     session.ownershipRetryDelay = Math.min(
       ownershipRetryMaxMs,
       Math.max(ownershipRetryMs, session.ownershipRetryDelay * 2),
     );
-    const timer = global.setTimeout(
-      awaitOwnedExit,
-      session.ownershipRetryDelay,
-    );
-    timer.unref();
+    global.setTimeout(awaitOwnedExit, session.ownershipRetryDelay).unref();
   };
-  awaitOwnedExit();
+  const awaitOwnedExit = () => {
+    if (session.completed) return;
+    const confirm = evidence => {
+      if (session.completed) return;
+      if (posixPs && !evidence) {
+        session.psFailures = (session.psFailures || 0) + 1;
+        if (
+          session.psFailures >= 3 &&
+          ownedGoneWithoutSnapshot(session) &&
+          session.childClosed
+        ) return finalizeSession(session);
+        return retryLater();
+      }
+      session.psFailures = 0;
+      const status = ownedProcessesStatus(session, evidence);
+      if (status.gone && session.childClosed) return finalizeSession(session);
+      signalTree(session, 'SIGKILL', status.snapshot, evidence && evidence.probes);
+      retryLater();
+    };
+    if (posixPs) gatherOwnershipEvidence(session, confirm);
+    else confirm(null);
+  };
+  if (!posixPs) {
+    scanOwnedPids(session);
+    signalTree(session, 'SIGKILL');
+    return awaitOwnedExit();
+  }
+  gatherOwnershipEvidence(session, evidence => {
+    if (session.completed) return;
+    if (evidence) signalTree(session, 'SIGKILL', evidence.snapshot, evidence.probes);
+    awaitOwnedExit();
+  });
 }
 function spawnSession(message, socket) {
   if (
@@ -1286,6 +1609,10 @@ function spawnSession(message, socket) {
   }
   if (sessions.has(message.sessionId)) {
     attachSession(message.sessionId, socket);
+    return;
+  }
+  if (terminatedSessionIds.has(message.sessionId)) {
+    send(socket, { type: 'error', sessionId: message.sessionId, message: 'Terminal session was already terminated' });
     return;
   }
   if (!ownerWatchdogReady) {
@@ -1306,13 +1633,27 @@ function spawnSession(message, socket) {
     });
     return;
   }
+  const nodeExecutable = resolveNodeExecutable(
+    process.execPath,
+    pathEnvValue(request.env || process.env),
+    process.platform,
+    isExecutableFile,
+  );
+  if (!nodeExecutable) {
+    send(socket, {
+      type: 'error',
+      sessionId: message.sessionId,
+      message:
+        'Node.js was not found: ' + process.execPath +
+        ' no longer exists and no node executable is on PATH',
+    });
+    return;
+  }
   const ownerToken = crypto.randomBytes(24).toString('hex');
   const guardToken = crypto.randomBytes(24).toString('hex');
   const ownerPidFile = ownerSessionPrefix + ownerToken + '.jsonl';
   const spawnEnv = Object.assign({}, request.env || process.env);
-  // fd 3 is a broker-lifetime pipe. The PTY wrapper blocks a tiny watchdog
-  // on it; a broker crash/SIGKILL closes the parent end in the kernel and the
-  // watchdog tears down its own process group without trusting a reusable PID.
+  // Note K (buildTerminalBrokerSource).
   if (process.platform !== 'win32') {
     spawnEnv.TASKCHUTE_BROKER_WATCH_FD = '3';
   }
@@ -1363,45 +1704,54 @@ function spawnSession(message, socket) {
       cwd: request.cwd,
       guardToken,
       controlFd: guardControlFd,
+      controlPipe: request.controlPipe === true,
     }),
     'utf8',
   ).toString('base64');
   let child;
   const rootStartedAtLower = Date.now();
   try {
+    // Note Z (buildTerminalBrokerSource).
     child = cp.spawn(
-      process.execPath,
-      ['-e', sessionGuardProgram, guardToken],
+      nodeExecutable,
+      ['-e', process.platform === 'win32' ? programPipeLoader(4) : sessionGuardProgram, guardToken],
       {
         cwd: request.cwd,
         env: spawnEnv,
         detached: process.platform !== 'win32',
         windowsHide: true,
-        stdio: process.platform === 'win32'
-          ? ['pipe', 'pipe', 'pipe', 'pipe']
-          : ['pipe', 'pipe', 'pipe', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe'],
       },
     );
+    if (process.platform === 'win32' && child.stdio[4]) {
+      child.stdio[4].on('error', () => {});
+      child.stdio[4].end(sessionGuardProgram);
+    }
   } catch (error) {
     try { fs.unlinkSync(ownerPidFile); } catch (_) {}
     send(socket, { type: 'error', sessionId: message.sessionId, message: String(error && error.message || error) });
     return;
   }
-  // POSIX ENOENT and similar launch failures are emitted asynchronously
-  // rather than thrown from cp.spawn(). Install an error listener before
-  // inspecting pid so a failed pending spawn cannot crash the broker.
+  // Note Q (buildTerminalBrokerSource).
   child.once('error', () => {});
   const guardControl =
     child.stdio && child.stdio[guardControlFd]
       ? child.stdio[guardControlFd]
       : null;
   if (guardControl) guardControl.on('error', () => {});
+  const watchPipe =
+    process.platform !== 'win32' && child.stdio ? child.stdio[3] : null;
+  if (watchPipe) watchPipe.on('error', () => {});
+  // Note T (buildTerminalBrokerSource).
+  child.once('exit', () => {
+    if (watchPipe) watchPipe.destroy();
+    if (guardControl) guardControl.destroy();
+  });
   const rootRecordDelayMs = Number(
     process.env.TASKCHUTE_BROKER_TEST_ROOT_RECORD_DELAY_MS,
   );
   if (Number.isFinite(rootRecordDelayMs) && rootRecordDelayMs > 0) {
-    // Deterministic crash-window test hook. The session guard remains
-    // responsive while the broker is deliberately blocked here.
+    // Crash-window test hook.
     Atomics.wait(
       new Int32Array(new SharedArrayBuffer(4)),
       0,
@@ -1446,12 +1796,15 @@ function spawnSession(message, socket) {
     send(socket, {
       type: 'error',
       sessionId: message.sessionId,
-      message: 'Terminal root ownership identity could not be recorded',
+      message: child && child.pid
+        ? 'Terminal root ownership identity could not be recorded'
+        : 'Terminal session process could not be started with ' + nodeExecutable,
     });
     return;
   }
   const session = {
     id: message.sessionId,
+    spawnLease: leaseKey(rendererLeaseOf(message)),
     child,
     clients: new Set([socket]),
     replayChunks: [],
@@ -1460,6 +1813,7 @@ function spawnSession(message, socket) {
     stderrDroppedChars: 0,
     sentinelCode: null,
     stopRequested: false,
+    terminatedUnavailable: false,
     completed: false,
     finishing: false,
     childClosed: false,
@@ -1467,6 +1821,7 @@ function spawnSession(message, socket) {
     killTimer: null,
     forceKillTimer: null,
     guardControl,
+    controlPipe: request.controlPipe === true,
     transcriptPath: message.transcriptPath,
     pressured: new Set(),
     pressureTimers: new Map(),
@@ -1515,8 +1870,7 @@ function spawnSession(message, socket) {
     broadcast(session, { type: 'data', sessionId: session.id, data: text });
   });
   child.on('exit', (code, signal) => {
-    // The per-session guard owns target-tree cleanup. Numeric group signalling
-    // here would race guard-PID reuse after the OS reports exit.
+    // Note T (buildTerminalBrokerSource).
     finish(session, code, signal, false);
   });
   child.on('close', (code, signal) => finish(session, code, signal, true));
@@ -1548,15 +1902,12 @@ function attachSession(id, socket) {
     transcriptPath: session.transcriptPath,
     outcome: session.outcome || undefined,
   };
-  // JSON escaping can expand control-char-heavy replay up to 6x, so the raw
-  // replay cap alone cannot keep the serialized frame under the client's
-  // frame limit. Trim from the head: the newest tail redraws the TUI.
+  // Note M (buildTerminalBrokerSource).
   let frame = JSON.stringify(payload);
   let optimistic = true;
   while (frame.length > attachedFrameBudget && payload.replay.length > 0) {
     const excess = frame.length - attachedFrameBudget;
-    // First pass assumes worst-case 6-byte escapes; the fallback drops one
-    // raw char per excess byte, which always fits on the next pass.
+    // Note M (buildTerminalBrokerSource).
     const drop = optimistic ? Math.ceil(excess / 6) : excess;
     optimistic = false;
     payload.replay = payload.replay.slice(Math.min(drop, payload.replay.length));
@@ -1573,6 +1924,16 @@ function pumpResize(session) {
     session.appliedResize.cols === next.cols &&
     session.appliedResize.rows === next.rows
   ) return;
+  // Note AA (buildTerminalBrokerSource).
+  if (session.controlPipe) {
+    const control = session.guardControl;
+    if (!control || control.destroyed) return;
+    try {
+      control.write('RESIZE ' + next.cols + ' ' + next.rows + '\n');
+      session.appliedResize = next;
+    } catch (_) {}
+    return;
+  }
   if (!session.ttyPath) {
     try {
       const tty = fs.readFileSync(session.transcriptPath + '.tty', 'utf8').trim();
@@ -1601,6 +1962,8 @@ function resizeSession(message) {
 function terminateUnavailableSession(id, socket) {
   const session = sessions.get(id);
   if (!session) {
+    if (terminatedSessionIds.size >= 4096) terminatedSessionIds.clear();
+    terminatedSessionIds.add(id);
     send(socket, { type: 'missing', sessionId: id });
     return;
   }
@@ -1608,16 +1971,15 @@ function terminateUnavailableSession(id, socket) {
     send(socket, {
       type: 'terminated-unavailable',
       sessionId: id,
-      interrupted: false,
+      interrupted: session.terminatedUnavailable,
       transcriptPath: session.transcriptPath,
       outcome: session.outcome || undefined,
     });
     return;
   }
-  // If a user stop was already in progress, preserve its normal stopped
-  // outcome. Otherwise this transport failure owns the forced termination
-  // and the renderer must surface it as interrupted.
-  const interrupted = !session.stopRequested;
+  // Note U (buildTerminalBrokerSource).
+  if (!session.stopRequested) session.terminatedUnavailable = true;
+  const interrupted = session.terminatedUnavailable;
   session.terminationClients.set(socket, interrupted);
   session.stopRequested = true;
   requestGuardStop(session, true);
@@ -1632,13 +1994,9 @@ function handle(socket, message) {
       socket.destroy();
       return;
     }
-    // Shutdown is idempotent across renderer generations. Every authenticated
-    // client receives the same completion ACK after all live children close;
-    // a second request must not sit until its local timeout.
+    // Note P (buildTerminalBrokerSource).
     if (shuttingDown) {
-      // The first waiter may already have triggered the ACK fan-out and
-      // server.close(). Existing authenticated sockets can still deliver a
-      // shutdown request in that window, so acknowledge it immediately.
+      // Note L (buildTerminalBrokerSource).
       if (shutdownAckReady) send(socket, { type: 'shutdown-ack' });
       else socket.destroy();
       return;
@@ -1660,10 +2018,7 @@ function handle(socket, message) {
         timer.unref();
         return;
       }
-      // ACK is a child-close confirmation, not merely an indication that a
-      // kill signal was attempted. If a child failed to close by the hard
-      // deadline, close the current waiters without ACK but keep the broker
-      // and ownership records alive for a later authenticated retry.
+      // Note F (buildTerminalBrokerSource).
       if (hasLiveSession) {
         for (const waiter of Array.from(shutdownWaiters)) waiter.destroy();
         shutdownWaiters.clear();
@@ -1681,7 +2036,8 @@ function handle(socket, message) {
       socket.destroy();
       return;
     }
-    cancelDeferredShutdown();
+    // Note V (buildTerminalBrokerSource).
+    if (message.keepShutdown !== true) cancelDeferredShutdown();
     send(socket, { type: 'renderer-lease-activated' });
     return;
   }
@@ -1696,30 +2052,8 @@ function handle(socket, message) {
       send(socket, { type: 'error', message: 'Invalid shutdown grace' });
       return;
     }
-    if (!rendererLeaseIsCurrent(message)) {
-      // ACK stale requests so an old renderer can finish tearing down, but
-      // never let its delayed control socket re-arm the current renderer's
-      // deadline.
-      send(socket, { type: 'shutdown-scheduled' });
-      return;
-    }
-    cancelDeferredShutdown();
-    deferredShutdownTimer = global.setTimeout(() => {
-      deferredShutdownTimer = null;
-      // Only an authenticated command received AFTER this deadline was armed
-      // cancels it (see the connection handler below). The old renderer's
-      // socket can remain open until the timer boundary during true app exit;
-      // treating mere socket presence as a renewal would skip cleanup and
-      // fall back to the much longer clientless TTL.
-      for (const active of sessions.values()) {
-        if (!active.completed) {
-          active.stopRequested = true;
-          requestGuardStop(active, true);
-        }
-      }
-      shutdown(false);
-    }, graceMs);
-    deferredShutdownTimer.unref();
+    // Note W (buildTerminalBrokerSource).
+    if (rendererLeaseIsCurrent(message)) armDeferredShutdown(graceMs);
     send(socket, { type: 'shutdown-scheduled' });
     return;
   }
@@ -1732,15 +2066,15 @@ function handle(socket, message) {
     socket.destroy();
     return;
   }
-  if (!rendererLeaseIsCurrent(message)) {
-    // An old renderer socket may remain authenticated after a replacement.
-    // Authentication proves only the vault broker secret; the monotonic
-    // renderer lease is what prevents its delayed input/stop/resize from
-    // controlling the newly adopted session.
+  const id = typeof message.sessionId === 'string' ? message.sessionId : '';
+  if (
+    !rendererLeaseIsCurrent(message) &&
+    !(message.op === 'terminate-unavailable' && spawnedUnderLease(id, message))
+  ) {
+    // Note I (buildTerminalBrokerSource).
     socket.destroy();
     return;
   }
-  const id = typeof message.sessionId === 'string' ? message.sessionId : '';
   if (!/^[A-Za-z0-9._:-]{1,256}$/.test(id)) {
     send(socket, { type: 'error', message: 'Invalid session id' });
     return;
@@ -1861,6 +2195,11 @@ const server = net.createServer(socket => {
       if (line) {
         try {
           const message = JSON.parse(line);
+          if (!authenticated && message && message.op === 'prove' && /^[a-f0-9]{64}$/.test(message.nonce)) {
+            send(socket, { type: 'proof', proof: crypto.createHmac('sha256', token).update(${JSON.stringify(BROKER_PROOF_PREFIX)} + message.nonce).digest('hex') });
+            newline = buffer.indexOf('\n');
+            continue;
+          }
           if (!message || message.token !== token) { socket.destroy(); return; }
           if (
             message.rendererLeaseToken !== undefined &&
@@ -1886,6 +2225,8 @@ const server = net.createServer(socket => {
             cancelDeferredShutdown();
           }
           handle(socket, message);
+          // Note W (buildTerminalBrokerSource).
+          if (message.rendererLeaseToken && rendererLeaseIsCurrent(message)) socket.lease = message;
         } catch (_) { socket.destroy(); return; }
       }
       newline = buffer.indexOf('\n');
@@ -1895,10 +2236,17 @@ const server = net.createServer(socket => {
     global.clearTimeout(authTimer);
     if (authenticated) clients.delete(socket);
     shutdownWaiters.delete(socket);
+    let left = false;
+    let attached = false;
     for (const session of sessions.values()) {
-      session.clients.delete(socket);
+      if (session.clients.delete(socket) && !session.completed) left = true;
+      if (!session.completed && Array.from(session.clients).some(c => rendererLeaseIsCurrent(c.lease))) attached = true;
       session.terminationClients.delete(socket);
       releasePressure(session, socket);
+    }
+    // Note W (buildTerminalBrokerSource).
+    if (left && !attached && !deferredShutdownTimer && rendererLeaseIsCurrent(socket.lease)) {
+      armDeferredShutdown(exitGraceMs);
     }
     scheduleIdle();
   });
@@ -1907,7 +2255,7 @@ const server = net.createServer(socket => {
 startOwnerWatchdog(() => {
   server.listen(0, '127.0.0.1', () => {
     const address = server.address();
-    const descriptor = JSON.stringify({ version: 1, port: address.port, token, pid: process.pid });
+    const descriptor = JSON.stringify({ version: 2, port: address.port, token, pid: process.pid });
     try {
       fs.writeFileSync(descriptorPath, descriptor, { mode: 0o600, flag: 'wx' });
       try { fs.chmodSync(descriptorPath, 0o600); } catch (_) {}
@@ -1918,6 +2266,6 @@ startOwnerWatchdog(() => {
 server.on('error', () => shutdown(false));
 process.on('SIGTERM', () => shutdown(false));
 process.on('SIGINT', () => shutdown(false));
-`
+`)
   return cachedBrokerSource
 }

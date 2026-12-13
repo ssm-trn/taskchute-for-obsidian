@@ -8,8 +8,11 @@
  * completely inert.
  */
 
+import { buildTaskGoalPath } from '@/features/goal/GoalPath'
+import { goalFolderForUi } from '@/features/goal/GoalLinks'
+import { ProjectInstructionsProvider } from '@/features/project/instructions/ProjectInstructionsProvider'
 import type { App } from 'obsidian'
-import type { PathManagerLike, TaskChutePluginLike, TaskChuteSettings } from '../../types'
+import type { PathManagerLike, PluginLogFn, TaskChutePluginLike, TaskChuteSettings } from '@/types'
 import { evaluateAiTaskAvailability } from './availability'
 import type { AiRunMode, AiTaskHost } from './types'
 import { AiTaskLogWriter } from './services/AiTaskLogWriter'
@@ -20,18 +23,27 @@ import {
 import { BinaryLocator } from './services/BinaryLocator'
 import { NodeProcessGateway } from './services/NodeProcessGateway'
 import type { AiDispatcher } from './services/dispatchers/Dispatcher'
-import { ClaudeCodeDispatcher } from './services/dispatchers/ClaudeCodeDispatcher'
-import { CodexDispatcher } from './services/dispatchers/CodexDispatcher'
+import { listAiAgents, mapAiAgents } from './agents'
+import { AiModelCatalog } from './models/AiModelCatalog'
+import { createDefaultModelReader, createModelListFetcher } from './models/modelListSources'
+import { AgentSessionHistory } from './sessions/AgentSessionHistory'
+import { SessionArchiveStore } from './sessions/SessionArchiveStore'
+import { IndexedDbSessionTextStore } from './sessions/SessionTextStore'
 import {
   TerminalDispatcher,
   type AiTerminalDispatcher,
 } from './services/dispatchers/TerminalDispatcher'
 import { BrokerTerminalDispatcher } from './services/dispatchers/BrokerTerminalDispatcher'
-import { TerminalSessionBrokerClient } from './services/TerminalSessionBroker'
+import { TerminalSessionBrokerClient, locateNodeOnDisk } from './services/TerminalSessionBroker'
 import { WorkspaceFileService } from './services/WorkspaceFileService'
+import { createShellForegroundProbe } from './services/terminal-title/ShellForegroundProbe'
+import { createWindowsShellForegroundProbe } from './services/terminal-title/WindowsShellForegroundProbe'
+import { WINDOWS_SHELL_ARGS } from './services/windows/WindowsInteractiveShell'
 import { RecipeService } from '../recipe/services/RecipeService'
 import { RecipeContextProvider } from '../recipe/services/RecipeContextProvider'
 import { AiRunSessionStateStore } from './services/AiRunSessionStateStore'
+import { folderConsentNeeded } from './services/AiFolderConsent'
+import { reloadRendererOnce } from './registerProcessCleanup'
 import {
   acquireRetainedAiTaskManager,
   AI_TASK_TERMINAL_RENDERER_LEASE_GENERATION_STORAGE_KEY,
@@ -51,7 +63,7 @@ export interface AiTaskPluginLike {
    * ask whether the license is active, and tests fake it with a single method.
    */
   licenseManager?: { isActive: () => boolean }
-  _log?: (level?: string, ...args: unknown[]) => void
+  _log?: PluginLogFn
 }
 
 const DEFAULT_LOG_RETENTION_DAYS = 30
@@ -97,14 +109,14 @@ export function createAiTaskManager(plugin: AiTaskPluginLike): AiTaskManager | u
   }
 
   const gateway = new NodeProcessGateway()
-  const binaryLocator = new BinaryLocator(gateway, () => ({
-    aiTaskClaudePath: plugin.settings.aiTaskClaudePath,
-    aiTaskCodexPath: plugin.settings.aiTaskCodexPath,
-  }))
-  const dispatchers: Record<AiTaskHost, AiDispatcher> = {
-    claude: new ClaudeCodeDispatcher(gateway),
-    codex: new CodexDispatcher(gateway),
-  }
+  const binaryLocator = new BinaryLocator(gateway, () =>
+    Object.fromEntries(
+      listAiAgents().map(({ pathSetting }) => [pathSetting.key, plugin.settings[pathSetting.key]]),
+    ),
+  )
+  const dispatchers: Record<AiTaskHost, AiDispatcher> = mapAiAgents((agent) =>
+    agent.createDispatcher(gateway),
+  )
   const logWriter = new AiTaskLogWriter({
     app: plugin.app,
     pathManager: {
@@ -164,8 +176,21 @@ export function createAiTaskManager(plugin: AiTaskPluginLike): AiTaskManager | u
     createAiTaskTerminalRendererLeaseIdentity(
       rendererLeaseGenerationStore,
     )
+  const conpty = gateway.getPtyTransport() === 'conpty'
+  const windowsBuildNumber = gateway.getWindowsBuildNumber()
+  let loggedTerminalUnavailable = false
+  // Windows runs the broker on the user's own Node.js. Without one, ConPTY
+  // sessions stay renderer-owned and end with the window, as before.
+  const brokerRuntimeAvailable =
+    !conpty || locateNodeOnDisk(gateway.getBaseEnv()).length > 0
+  if (!brokerRuntimeAvailable) {
+    log('debug', '[AiTask] No Node.js found; terminals end when the window reloads')
+  }
   const terminalDispatcher: AiTerminalDispatcher =
-    gateway.isPtySupported() && brokerIdentity !== undefined
+    // ConPTY support is known only once its probe has run, before any spawn.
+    (conpty || gateway.isPtySupported()) &&
+    brokerIdentity !== undefined &&
+    brokerRuntimeAvailable
       ? new BrokerTerminalDispatcher(
           gateway,
           new TerminalSessionBrokerClient({
@@ -174,34 +199,119 @@ export function createAiTaskManager(plugin: AiTaskPluginLike): AiTaskManager | u
             rendererLeaseOwnerId: initialRendererLease.ownerId,
             rendererLeaseGeneration: initialRendererLease.generation,
             getEnv: () => gateway.getBaseEnv(),
+            // A + terminal can be the first thing opened, before any AI task
+            // has captured the login shell's PATH that nvm & co. live on.
+            prepareEnv: () => gateway.refreshLoginShellPath(),
             log: (level, ...args) => log(level, ...args),
           }),
+          (level, ...args) => log(level, ...args),
         )
       : new TerminalDispatcher(gateway)
 
+  const sessionHistory = new AgentSessionHistory(
+    {
+      homeDirectory: () => gateway.getHomeDirectory(),
+      listEntries: (path) => gateway.listEntries(path),
+      stat: (path) => gateway.statPath(path),
+      readRange: (path, position, length) => gateway.readFileRange(path, position, length),
+      readSqliteTable: (path, table, keys) => gateway.readSqliteTable(path, table, keys),
+    },
+    new Map(
+      listAiAgents().flatMap((agent) => (agent.sessions ? [[agent.id, agent.sessions] as const] : [])),
+    ),
+    new SessionArchiveStore({
+      loadLocalStorage: (key) => localStorageApp.loadLocalStorage?.(key),
+      saveLocalStorage: (key, value) => localStorageApp.saveLocalStorage?.(key, value),
+    }),
+    // Conversations extracted for search stay on this device, out of the vault.
+    new IndexedDbSessionTextStore(window.indexedDB),
+  )
+
+  // Model lists come from the CLIs installed here, so they stay on this device.
+  const modelCatalog = new AiModelCatalog(
+    {
+      loadLocalStorage: (key) => localStorageApp.loadLocalStorage?.(key),
+      saveLocalStorage: (key, value) => localStorageApp.saveLocalStorage?.(key, value),
+    },
+    createModelListFetcher(gateway, binaryLocator),
+    createDefaultModelReader(gateway),
+  )
+
   const deps: AiTaskManagerDeps = {
     app: plugin.app,
+    sessionHistory,
+    modelCatalog,
     dispatchers,
     binaryLocator,
     logWriter,
     terminal: {
       dispatcher: terminalDispatcher,
       isSupported: () => gateway.isPtySupported(),
+      ensureSupported: async () => {
+        await gateway.ensurePtyCapability()
+        const reason = gateway.getPtyUnavailableReason()
+        if (reason !== undefined && !loggedTerminalUnavailable) {
+          loggedTerminalUnavailable = true
+          log('warn', '[AiTask] Terminal mode unavailable; using conversation mode', reason)
+        }
+      },
+      getUnavailableReason: () => gateway.getPtyUnavailableReason(),
+      ...(conpty
+        ? {
+            windowsPty: {
+              backend: 'conpty' as const,
+              ...(windowsBuildNumber === null ? {} : { buildNumber: windowsBuildNumber }),
+            },
+          }
+        : {}),
       makeTempFilePath: (prefix: string) => gateway.makeTempFilePath(prefix),
       readAndDeleteFile: (path: string) => gateway.readAndDeleteFile(path),
-      // Plain shell sessions (U2 split panels) spawn the user's login shell.
-      getShellPath: () => gateway.getShellPath(),
+      // Plain shell sessions (+ and split) spawn the user's login shell; on
+      // Windows, PowerShell (see WindowsInteractiveShell).
+      ...(conpty
+        ? {
+            getShellPath: () => gateway.getWindowsInteractiveShellPath(),
+            getShellArgs: () => WINDOWS_SHELL_ARGS,
+          }
+        : { getShellPath: () => gateway.getShellPath() }),
+      // Their tabs are named after the program in the foreground: POSIX `ps`,
+      // or what the ConPTY host writes next to the transcript on Windows.
+      ...(conpty
+        ? {
+            probeShellForeground: createWindowsShellForegroundProbe({
+              readForeground: (path) => gateway.readConPtyForeground(path),
+            }),
+          }
+        : {
+            probeShellForeground: createShellForegroundProbe({
+              readTtyPath: (path) => gateway.readPtyTtyPath(path),
+              execCapture: (command, args, timeoutMs) =>
+                gateway.execCapture(command, args, timeoutMs),
+            }),
+          }),
     },
     workspaceFiles: new WorkspaceFileService(gateway),
+    projectInstructionsProvider: new ProjectInstructionsProvider(
+      plugin.app,
+      () => plugin.settings.projectTitlePrefix ?? '',
+    ),
+    // LEV-425: only while goals are on and have a folder, like the goal UI.
+    goalPathProvider: {
+      getGoalPath: async (taskFile, frontmatter) => {
+        const folder = goalFolderForUi(plugin.settings)
+        return folder ? buildTaskGoalPath(plugin.app, taskFile.path, frontmatter, folder) : null
+      },
+    },
     recipeContextProvider: new RecipeContextProvider({
       isFeatureEnabled: () => plugin.settings.recipeFeatureEnabled === true,
       getRecipeFolderPath: () => recipeService.getRecipeFolderPath(),
       loadRecipe: (path) => recipeService.loadRecipe(path),
     }),
-    // Terminal is the default experience. Without a bundled Windows ConPTY
-    // native runtime, win32 uses the cross-platform conversation pipeline.
+    // Terminal is the default everywhere; resolveRunMode falls back where it cannot run.
     getRunMode: (): AiRunMode =>
       plugin.settings.aiTaskRunMode === 'headless' ? 'headless' : 'terminal',
+    // A folder (or trust) this device has not approved never spawns (LEV-390).
+    isWorkingFolderAllowed: (run) => folderConsentNeeded(localStorageApp, run) === null,
     sessionState,
     log,
   }
@@ -212,6 +322,14 @@ export function createAiTaskManager(plugin: AiTaskPluginLike): AiTaskManager | u
     undefined,
     undefined,
     rendererLeaseGenerationStore,
+    () => {
+      // Updating from a release that sent the broker token without proof
+      // (LEV-391). Its terminal handles keep broker clients this bundle cannot
+      // reach, so reload the window once: that ends them all, and the broker
+      // sessions are restored by the next renderer as on any reload.
+      log('warn', '[AiTask] Reloading once to retire the previous release\'s terminal clients')
+      reloadRendererOnce(plugin.app)
+    },
   )
   if (retained) {
     plugin.aiTaskRuntimeLeaseGeneration =

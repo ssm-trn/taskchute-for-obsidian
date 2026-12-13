@@ -9,33 +9,28 @@ import type {
   SettingDefinitionItem,
   SettingDefinitionRender,
 } from 'obsidian'
-import { Setting, SettingGroup, mockApp } from 'obsidian'
+import { Platform, Setting, SettingGroup, mockApp } from 'obsidian'
 
-import { TaskChuteSettingTab } from '../../../src/settings/SettingsTab'
-import {
-  PRO_SECTION_UNLOCK_CLICKS,
-  ProUnlockState,
-  isProSectionVisible,
-} from '../../../src/settings/proUnlockState'
-import type { SectionContext } from '../../../src/settings/types'
-import { setLocaleOverride, t } from '../../../src/i18n'
-import type { LicenseManager } from '../../../src/features/license/services/LicenseManager'
-import { flatten, isVisible, pageNamed } from '../../settings/definitionHelpers'
+import { TaskChuteSettingTab } from '@/settings/SettingsTab'
+import { t } from '@/i18n'
+import { setObsidianLanguage } from '@tests/utils/locale'
+import type { LicenseManager } from '@/features/license/services/LicenseManager'
+import { flatten, isVisible, pageNamed } from '@tests/settings/definitionHelpers'
 
-jest.mock('../../../src/features/license/ui/DeviceListView', () => ({
+jest.mock('@/features/license/ui/DeviceListView', () => ({
   DeviceListView: jest.fn().mockImplementation(() => ({ dispose: jest.fn() })),
 }))
 
-jest.mock('../../../src/ui/modals/ConfirmModal', () => ({
+jest.mock('@/ui/modals/ConfirmModal', () => ({
   showConfirmModal: jest.fn().mockResolvedValue(true),
   showInfoModal: jest.fn().mockResolvedValue(undefined),
 }))
 
-const { DeviceListView } = require('../../../src/features/license/ui/DeviceListView') as {
+const { DeviceListView } = require('@/features/license/ui/DeviceListView') as {
   DeviceListView: jest.Mock
 }
 
-const { showConfirmModal } = require('../../../src/ui/modals/ConfirmModal') as {
+const { showConfirmModal } = require('@/ui/modals/ConfirmModal') as {
   showConfirmModal: jest.Mock
 }
 
@@ -286,13 +281,13 @@ describe('Pro settings section', () => {
     })
 
     test('sends Japanese users to the Japanese purchase page', () => {
-      setLocaleOverride('ja')
+      setObsidianLanguage('ja')
       try {
         expect(openPurchasePage(fakeManager())).toBe(
           'https://obsidian.levers.co.jp/ja/howto/pro-license',
         )
       } finally {
-        setLocaleOverride('en')
+        setObsidianLanguage('en')
       }
     })
 
@@ -393,14 +388,17 @@ describe('Pro settings section', () => {
     })
 
     test('shows nothing in place of a code this device may not use', () => {
-      // The code may still be in data.json — it has to be, other machines share
-      // it — but this device may no longer use it, so showing it here would be
-      // offering something that does nothing. The licence id used to stand in;
-      // the server no longer sends one, and it named nothing the user could act
-      // on. What is left is the way out.
+      // A code left in data.json by an older version is not one this device
+      // acts with, so showing it here would be offering something that does
+      // nothing. The licence id used to stand in; the server no longer sends
+      // one, and it named nothing the user could act on. What is left is the
+      // field to enter the code, and the way out.
       const items = proItems(activeManager(), CODE)
+      const row = items.find(
+        (item) => 'name' in item && item.name === 'License code',
+      )
 
-      expect(names(items)).not.toContain('License code')
+      expect('render' in (row ?? {})).toBe(true)
       expect(descs(items)).not.toContain('TCP-AAAA-BBBB-CCCC-DDDD')
       expect(names(items)).not.toContain('License ID')
       expect(names(items)).toContain('Sign out on this device')
@@ -464,20 +462,44 @@ describe('Pro settings section', () => {
     })
 
     /**
-     * The token lives in device-local storage and the code in the synced vault
-     * settings, so a vault can be licensed while holding no code at all. Every
-     * request needs the code, so the seat list can only fail — and the active
-     * screen has no field to supply one. Without a way out, the device is stuck
-     * there until the token expires.
+     * The code lives on the device now (LEV-389), so a device updated after
+     * another one moved the code out of the synced settings is licensed while
+     * holding no code at all. Every request needs the code, so the seat list
+     * can only fail. The screen asks for the code once instead, and keeps the
+     * way out.
      */
-    describe('and this vault holds no code', () => {
-      test('offers a way out instead of a seat list that cannot work', () => {
+    describe('and this device holds no code', () => {
+      test('asks for the code and offers a way out instead of a seat list that cannot work', () => {
         const items = proItems(activeManager())
 
+        expect(names(items)).toContain('License code')
+        expect(
+          descs(items).some((desc) =>
+            desc.includes('This device has no license code stored yet'),
+          ),
+        ).toBe(true)
         expect(names(items)).toContain('Sign out on this device')
         // The list needs the code for its every request, so all it could show
         // is a permanent no_activation_code.
         expect(headings(items)).not.toContain('Devices')
+      })
+
+      test('activates with the code typed into the row, keeping the token until it succeeds', async () => {
+        const manager = fakeManager({
+          getState: () => ({ status: 'active', token: {}, license: ACTIVE_SUMMARY }),
+          isActive: () => true,
+          getLicenseSummary: () => ACTIVE_SUMMARY,
+          getStoredCode: () => undefined,
+          activate: jest.fn().mockResolvedValue({ ok: true }),
+          signOutLocally: jest.fn(),
+        })
+        const { setting } = invokeRender(codeItem(manager))
+
+        await setting.__textComponents[0].__triggerChange(CODE)
+        await setting.__buttons[0].__click()
+
+        expect(manager.activate).toHaveBeenCalledWith(CODE)
+        expect(manager.signOutLocally).not.toHaveBeenCalled()
       })
 
       test('signs out on this device once confirmed', async () => {
@@ -523,55 +545,50 @@ describe('Pro settings section', () => {
   })
 
   describe('visibility', () => {
-    function context(manager: LicenseManager | undefined): SectionContext & {
-      plugin: { licenseManager: LicenseManager | undefined }
-    } {
-      return {
-        app: mockApp,
-        plugin: { licenseManager: manager },
-        update: jest.fn(),
-        refreshDomState: jest.fn(),
-      } as unknown as SectionContext & {
-        plugin: { licenseManager: LicenseManager | undefined }
-      }
-    }
-
-    function unlockedState(): ProUnlockState {
-      const unlock = new ProUnlockState()
-      for (let i = 0; i < PRO_SECTION_UNLOCK_CLICKS; i += 1) unlock.registerClick()
-      return unlock
-    }
-
-    test('stays hidden without a license until the click unlock', () => {
-      expect(isProSectionVisible(context(fakeManager()), new ProUnlockState())).toBe(false)
-      expect(isProSectionVisible(context(fakeManager()), unlockedState())).toBe(true)
-      expect(isProSectionVisible(context(undefined), new ProUnlockState())).toBe(false)
-    })
-
-    test('shows for an active license without any unlock clicks', () => {
-      // Otherwise a paying user loses the AI settings and the seat list on
-      // every reload, with no way back except rediscovering the click unlock.
-      expect(isProSectionVisible(context(activeManager()), new ProUnlockState())).toBe(true)
-    })
-
-    test('hides again when the license goes away mid-session', () => {
-      // Releasing this device leaves an unlicensed manager behind. Nothing is
-      // latched, so the section goes back into hiding with it.
-      const ctx = context(activeManager())
-      const unlock = new ProUnlockState()
-      expect(isProSectionVisible(ctx, unlock)).toBe(true)
-
-      ctx.plugin.licenseManager = fakeManager()
-      expect(isProSectionVisible(ctx, unlock)).toBe(false)
-    })
-
-    test('the page itself is hidden while the section is locked', () => {
+    /**
+     * The section is no longer hidden behind a click unlock: the AI feature is
+     * public, so an unlicensed vault has to be able to find the page that sells
+     * it and takes the code.
+     */
+    test('shows the page without a license, marked as not activated', () => {
       const page = pageNamed(
         createTab(fakeManager()).getSettingDefinitions(),
         'Pro settings',
       )
 
-      expect(isVisible(page as { visible?: boolean | (() => boolean) })).toBe(false)
+      expect(page).toBeDefined()
+      expect(isVisible(page as { visible?: boolean | (() => boolean) })).toBe(true)
+    })
+
+    test('shows the page for an active license', () => {
+      const page = pageNamed(
+        createTab(activeManager()).getSettingDefinitions(),
+        'Pro settings',
+      )
+
+      expect(page).toBeDefined()
+      expect(isVisible(page as { visible?: boolean | (() => boolean) })).toBe(true)
+    })
+
+    /**
+     * Mobile cannot spawn the CLI the license buys, so the page is dropped from
+     * the definitions entirely rather than merely hidden — a hidden page's
+     * contents still reach the settings search.
+     */
+    test('drops the page on mobile', () => {
+      Platform.isDesktop = false
+      Platform.isMobile = true
+      try {
+        const page = pageNamed(
+          createTab(activeManager()).getSettingDefinitions(),
+          'Pro settings',
+        )
+
+        expect(page).toBeUndefined()
+      } finally {
+        Platform.isDesktop = true
+        Platform.isMobile = false
+      }
     })
   })
 

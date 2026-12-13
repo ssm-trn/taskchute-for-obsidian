@@ -1,14 +1,15 @@
 import { Notice } from 'obsidian'
 ;
 
-import { t } from "../../i18n";
-import { VIEW_TYPE_TASKCHUTE } from "../../types";
+import { t } from "@/i18n";
+import { VIEW_TYPE_TASKCHUTE } from "@/types";
+import { showLeaf } from "@/utils/showLeaf";
 
-import type { TaskChutePluginLike } from "../../types";
+import type { TaskChutePluginLike } from "@/types";
 import type {
   AmbientAiTaskStartedRun,
   TaskChuteView,
-} from "../../features/core/views/TaskChuteView";
+} from "@/features/core/views/TaskChuteView";
 
 export interface TaskChuteBackgroundViewSession {
   view: TaskChuteView
@@ -41,6 +42,17 @@ export class TaskChuteViewController {
     return null
   }
 
+  /** Every open TaskChute view, in leaf order. */
+  getViews(): TaskChuteView[] {
+    return this.plugin.app.workspace
+      .getLeavesOfType(VIEW_TYPE_TASKCHUTE)
+      .map((leaf) => leaf.view as TaskChuteView | undefined)
+      .filter(
+        (view): view is TaskChuteView =>
+          view?.getViewType?.() === VIEW_TYPE_TASKCHUTE,
+      )
+  }
+
   async activateView(options: { reveal?: boolean } = {}): Promise<void> {
     const reveal = options.reveal !== false
     const { workspace } = this.plugin.app;
@@ -48,7 +60,7 @@ export class TaskChuteViewController {
 
     if (leaves.length > 0) {
       if (reveal) {
-        await workspace.revealLeaf(leaves[0]);
+        await showLeaf(workspace, leaves[0]);
       }
       return;
     }
@@ -58,7 +70,7 @@ export class TaskChuteViewController {
     const leaf = workspace.getLeaf(reveal ? false : 'tab');
     await leaf.setViewState({ type: VIEW_TYPE_TASKCHUTE, active: reveal });
     if (reveal) {
-      await workspace.revealLeaf(leaf);
+      await showLeaf(workspace, leaf);
     }
   }
 
@@ -245,6 +257,43 @@ export class TaskChuteViewController {
     await view.resetSelectedTask();
   }
 
+  /** Opens the comment input for the running task (or the day), bringing the view up first. */
+  async triggerLeaveComment(): Promise<void> {
+    const view = await this.getOrCreateView(["leaveComment"]);
+    if (!view) {
+      new Notice(t("notices.viewNotOpen", "TaskChute view is not open"));
+      return;
+    }
+    await showLeaf(this.plugin.app.workspace, view.leaf);
+    view.leaveComment();
+  }
+
+  /**
+   * The running task's comment, in a modal over whatever is on screen: the
+   * view is created if needed but not brought to the front (LEV-415).
+   */
+  async triggerLeaveRunningComment(): Promise<void> {
+    const view = await this.getOrCreateView(["leaveRunningComment"]);
+    if (!view) {
+      new Notice(t("notices.viewNotOpen", "TaskChute view is not open"));
+      return;
+    }
+    view.leaveRunningComment();
+  }
+
+  /** Shows the AI pane with the session history, bringing the view up first. */
+  async triggerOpenSessionHistory(): Promise<void> {
+    const view = await this.getOrCreateView(["openSessionHistory"]);
+    if (!view) {
+      new Notice(t("notices.viewNotOpen", "TaskChute view is not open"));
+      return;
+    }
+    await showLeaf(this.plugin.app.workspace, view.leaf);
+    if (!view.openSessionHistory()) {
+      new Notice(t("notices.sessionHistoryUnavailable", "Turn on AI tasks to use the session history."));
+    }
+  }
+
   reorganizeIdleTasks(): void {
     const view = this.getView();
     if (!view) {
@@ -252,17 +301,5 @@ export class TaskChuteViewController {
       return;
     }
     view.reorganizeIdleTasks();
-  }
-
-  applyLocaleToActiveView(): void {
-    const view = this.getView();
-    const viewWithLocale = view as TaskChuteView & { applyLocale?: () => void };
-    if (viewWithLocale && typeof viewWithLocale.applyLocale === "function") {
-      try {
-        viewWithLocale.applyLocale();
-      } catch (error) {
-        console.warn("Failed to apply locale to TaskChuteView", error);
-      }
-    }
   }
 }

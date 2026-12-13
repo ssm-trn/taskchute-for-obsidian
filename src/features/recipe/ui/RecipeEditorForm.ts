@@ -1,5 +1,5 @@
-import { t } from '../../../i18n'
-import { applyIcon } from '../../../ui/icons'
+import { t } from '@/i18n'
+import { applyIcon } from '@/ui/icons'
 import RecipeReorderPointerDrag, { appendRecipeDragHandleIcon } from './RecipeReorderPointerDrag'
 
 let recipeEditorFormId = 0
@@ -100,7 +100,10 @@ export class RecipeEditorForm {
     })
     goalGroup.createDiv({
       cls: 'recipe-field-description',
-      text: t('recipes.manager.goalDescription', 'Describe what must be true before this task is complete.'),
+      text: t(
+        'recipes.manager.goalDescription',
+        "Describe what must be true before this task is complete. This is not a goal's success line (why and how far): it is when this one task is done.",
+      ),
     })
     this.goalInput = goalGroup.createEl('textarea', {
       cls: 'form-input recipe-goal-input',

@@ -1,6 +1,7 @@
 import { TFile } from 'obsidian'
 import {
   AiPromptNotFoundError,
+  AiShellUnavailableError,
   AiTaskManager,
   AiTerminalFollowUpError,
   TERMINAL_DATA_BUFFER_LIMIT,
@@ -8,20 +9,20 @@ import {
   TERMINAL_TRANSCRIPT_STRIP_INPUT_LIMIT,
   TERMINAL_TRANSCRIPT_UNAVAILABLE_PLACEHOLDER,
   type AiTaskManagerDeps,
-} from '../../../src/features/ai-task/services/AiTaskManager'
+} from '@/features/ai-task/services/AiTaskManager'
 import type {
   AiDispatcher,
   AiGraceTimer,
   AiRunCallbacks,
   AiRunExitOutcome,
   AiRunRequest,
-} from '../../../src/features/ai-task/services/dispatchers/Dispatcher'
+} from '@/features/ai-task/services/dispatchers/Dispatcher'
 import type {
   AiTerminalDispatcher,
   TerminalRunCallbacks,
   TerminalRunRequest,
-} from '../../../src/features/ai-task/services/dispatchers/TerminalDispatcher'
-import type { AiRunRecord, AiStreamEvent } from '../../../src/features/ai-task/types'
+} from '@/features/ai-task/services/dispatchers/TerminalDispatcher'
+import type { AiRunRecord, AiStreamEvent } from '@/features/ai-task/types'
 
 function flushPromises(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0))
@@ -172,7 +173,7 @@ function createTerminalHarness(options: HarnessOptions = {}) {
         })),
       },
     },
-    dispatchers: { claude: headless, codex: headless },
+    dispatchers: { claude: headless, codex: headless, cursor: headless },
     binaryLocator: { resolve: jest.fn(async () => '/bin/claude') },
     logWriter: withTerminalWriter
       ? { writeRunLog, writeTerminalRunLog, pruneOldLogs }
@@ -228,6 +229,7 @@ describe('AiTaskManager terminal mode routing', () => {
 
     const record = await harness.manager.startRun(makeTaskFile(), {
       instanceId: 'inst-42',
+      allowSkipPermissions: true,
     })
 
     expect(harness.terminal.runs).toHaveLength(1)
@@ -252,7 +254,72 @@ describe('AiTaskManager terminal mode routing', () => {
       rows: 24,
       cols: 80,
       transcriptPath: record.transcriptPath,
+      mayReplaceBroker: expect.any(Function) as unknown,
     })
+  })
+
+  test("Cursor in the terminal gets the task's own args; the folder is trusted only when the task says so", async () => {
+    const harness = createTerminalHarness({
+      frontmatter: { ai_task: true, ai_task_host: 'cursor', ai_task_args: '--sandbox disabled' },
+    })
+
+    await harness.manager.startRun(makeTaskFile(), { mode: 'terminal' })
+
+    expect(harness.terminal.last.request).toEqual(
+      expect.objectContaining({
+        terminalFallbackCommand: 'cursor-agent',
+        extraArgs: ['--sandbox', 'disabled'],
+      }),
+    )
+  })
+
+  test('resumes a past agent session in a terminal tab with the CLI resume arguments, attached to no task', async () => {
+    const harness = createTerminalHarness()
+
+    const record = await harness.manager.resumeAgentSession({
+      host: 'claude',
+      sessionId: '4b2c1d3e-0a1b-4c2d-8e3f-abc123abc123',
+      cwd: '/work/project',
+      name: 'Plan the move',
+      cols: 100,
+      rows: 30,
+    })
+
+    expect(record).toEqual(expect.objectContaining({ host: 'shell', taskPath: '', taskName: 'Plan the move', mode: 'terminal', cwd: '/work/project' }))
+    expect(harness.terminal.last.request).toEqual(
+      expect.objectContaining({
+        binaryPath: '/bin/claude',
+        terminalFallbackCommand: 'claude',
+        prompt: '',
+        cwd: '/work/project',
+        extraArgs: ['--resume', '4b2c1d3e-0a1b-4c2d-8e3f-abc123abc123'],
+        cols: 100,
+        rows: 30,
+      }),
+    )
+  })
+
+  test('a resumed session joins the tab set of the run it was opened beside, while that run is known', async () => {
+    const harness = createTerminalHarness()
+    const task = await harness.manager.startRun(makeTaskFile(), { mode: 'terminal' })
+
+    const joined = await harness.manager.resumeAgentSession({
+      host: 'claude',
+      sessionId: '4b2c1d3e-0a1b-4c2d-8e3f-abc123abc123',
+      cwd: '/work/project',
+      name: 'Plan the move',
+      parentRunId: task.id,
+    })
+    const unknown = await harness.manager.resumeAgentSession({
+      host: 'claude',
+      sessionId: '4b2c1d3e-0a1b-4c2d-8e3f-abc123abc123',
+      cwd: '/work/project',
+      name: 'Plan the move',
+      parentRunId: 'ai-run-closed',
+    })
+
+    expect(joined.parentRunId).toBe(task.id)
+    expect(unknown.parentRunId).toBeUndefined()
   })
 
   test('renderer transition preserves a broker-owned terminal run', async () => {
@@ -466,6 +533,151 @@ describe('AiTaskManager terminal mode routing', () => {
 
     expect(record.mode).toBe('headless')
     expect(record.instanceId).toBe('inst-7')
+  })
+})
+
+/** Windows settles terminal support asynchronously (the ConPTY probe). */
+describe('AiTaskManager runtime terminal capability', () => {
+  function terminalDepsOf(
+    harness: ReturnType<typeof createTerminalHarness>,
+  ): NonNullable<AiTaskManagerDeps['terminal']> {
+    const terminal = harness.deps.terminal
+    if (!terminal) throw new Error('harness has no terminal deps')
+    return terminal
+  }
+
+  test('waits for the capability check before choosing terminal mode', async () => {
+    const harness = createTerminalHarness({ runMode: 'terminal' })
+    let supported = false
+    harness.isSupported.mockImplementation(() => supported)
+    const ensureSupported = jest.fn(async () => {
+      supported = true
+    })
+    terminalDepsOf(harness).ensureSupported = ensureSupported
+
+    const record = await harness.manager.startRun(makeTaskFile(), { mode: 'terminal' })
+
+    expect(ensureSupported).toHaveBeenCalledTimes(1)
+    expect(record.mode).toBe('terminal')
+    expect(harness.terminal.runs).toHaveLength(1)
+  })
+
+  test('session resume waits for the capability check (Windows ConPTY probe)', async () => {
+    const harness = createTerminalHarness()
+    let supported = false
+    harness.isSupported.mockImplementation(() => supported)
+    terminalDepsOf(harness).ensureSupported = jest.fn(async () => {
+      supported = true
+    })
+
+    expect(harness.manager.supportsSessionResume()).toBe(false)
+    await harness.manager.settleSessionResumeSupport()
+    expect(harness.manager.supportsSessionResume()).toBe(true)
+  })
+
+  test('resumes a session before the capability check has settled', async () => {
+    const harness = createTerminalHarness()
+    let supported = false
+    harness.isSupported.mockImplementation(() => supported)
+    terminalDepsOf(harness).ensureSupported = jest.fn(async () => {
+      supported = true
+    })
+
+    await harness.manager.resumeAgentSession({ host: 'claude', sessionId: '4b2c1d3e-0a1b-4c2d-8e3f-abc123abc123', cwd: '/work/project', name: 'Plan the move' })
+
+    expect(harness.terminal.runs).toHaveLength(1)
+  })
+
+  test('falls back to conversation mode and exposes why when the check fails', async () => {
+    const harness = createTerminalHarness({ runMode: 'terminal', supported: false })
+    const terminal = terminalDepsOf(harness)
+    terminal.ensureSupported = jest.fn(async () => undefined)
+    terminal.getUnavailableReason = () => 'the ConPTY probe exited with code 65'
+
+    const record = await harness.manager.startRun(makeTaskFile())
+
+    expect(record.mode).toBe('headless')
+    expect(harness.headless.runs).toHaveLength(1)
+    expect(harness.manager.getTerminalUnavailableReason()).toBe(
+      'the ConPTY probe exited with code 65',
+    )
+  })
+
+  test('reports no unavailable reason while terminals work', () => {
+    const harness = createTerminalHarness({ supported: true })
+    terminalDepsOf(harness).getUnavailableReason = () => 'stale reason'
+
+    expect(harness.manager.getTerminalUnavailableReason()).toBeUndefined()
+  })
+
+  test('headless requests never pay for the capability check', async () => {
+    const harness = createTerminalHarness({ runMode: 'headless' })
+    const ensureSupported = jest.fn(async () => undefined)
+    terminalDepsOf(harness).ensureSupported = ensureSupported
+
+    await harness.manager.startRun(makeTaskFile())
+
+    expect(ensureSupported).not.toHaveBeenCalled()
+  })
+
+  test('a throwing capability check still starts the run in conversation mode', async () => {
+    const harness = createTerminalHarness({ runMode: 'terminal', supported: false })
+    terminalDepsOf(harness).ensureSupported = jest.fn(async () => {
+      throw new Error('probe crashed')
+    })
+
+    const record = await harness.manager.startRun(makeTaskFile())
+
+    expect(record.mode).toBe('headless')
+  })
+
+  test('keeps shell sessions unavailable where the terminal turns them off', () => {
+    const harness = createTerminalHarness({ supported: true })
+    const terminal = terminalDepsOf(harness)
+    terminal.getShellPath = () => 'C:\\Windows\\System32\\cmd.exe'
+    terminal.shellSessionsSupported = false
+
+    expect(harness.manager.supportsShellSessions()).toBe(false)
+    expect(() => harness.manager.startShellSession()).toThrow(AiShellUnavailableError)
+    expect(harness.terminal.runs).toHaveLength(0)
+  })
+
+  test('offers shell sessions on Windows once the ConPTY probe has proven the terminal', async () => {
+    const harness = createTerminalHarness({ supported: false, runMode: 'headless' })
+    let supported = false
+    harness.isSupported.mockImplementation(() => supported)
+    const ensureSupported = jest.fn(async () => {
+      supported = true
+    })
+    const terminal = terminalDepsOf(harness)
+    terminal.getShellPath = () => 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
+    terminal.ensureSupported = ensureSupported
+
+    expect(harness.manager.supportsShellSessions()).toBe(false)
+    // Asked whatever the run mode, as + is on macOS.
+    await harness.manager.settleShellSessionSupport()
+
+    expect(ensureSupported).toHaveBeenCalledTimes(1)
+    expect(harness.manager.supportsShellSessions()).toBe(true)
+  })
+
+  test('offers shell sessions where the terminal can host a login shell', () => {
+    const harness = createTerminalHarness({ supported: true })
+    terminalDepsOf(harness).getShellPath = () => '/bin/zsh'
+
+    expect(harness.manager.supportsShellSessions()).toBe(true)
+  })
+
+  test("exposes the terminal's windowsPty hint for the xterm view", () => {
+    const harness = createTerminalHarness()
+    expect(harness.manager.getTerminalWindowsPty()).toBeUndefined()
+
+    terminalDepsOf(harness).windowsPty = { backend: 'conpty', buildNumber: 22631 }
+
+    expect(harness.manager.getTerminalWindowsPty()).toEqual({
+      backend: 'conpty',
+      buildNumber: 22631,
+    })
   })
 })
 
@@ -1104,6 +1316,20 @@ describe('AiTaskManager concurrent terminal runs', () => {
   })
 })
 
+describe('AiTaskManager restartTerminals with AI tasks (LEV-405)', () => {
+  test('counts the AI tasks running in terminals', async () => {
+    const harness = createTerminalHarness()
+    const record = await harness.manager.startRun(makeTaskFile('TaskChute/Task/Task A.md', 'Task A'))
+    await harness.manager.startRun(makeTaskFile('TaskChute/Task/Task B.md', 'Task B'))
+    expect(harness.manager.countLiveTerminalTasks()).toBe(2)
+
+    harness.manager.stopRun(record.id)
+    harness.terminal.runs[0].exit({ status: 'stopped', exitCode: null, signal: 'SIGTERM' })
+    await flushPromises()
+    expect(harness.manager.countLiveTerminalTasks()).toBe(1)
+  })
+})
+
 describe('AiTaskManager dispose during live terminal sessions', () => {
   test('dispose() stops the session, escalates to forceKill, and silences terminal listeners', async () => {
     const timerCallbacks: Array<() => void> = []
@@ -1427,6 +1653,41 @@ describe('AiTaskManager carried fixes: stopped-run buffers + releaseRun', () => 
     expect(failed?.status).toBe('failed')
     harness.manager.releaseRun(failed.id)
     expect(harness.manager.getRuns()).toEqual([])
+  })
+
+  // LEV-382: closing a task's tab must not take the terminals beside it, so
+  // the task's record stays as their row, saved even though it stopped.
+  test('releaseRun keeps a run while terminals opened beside it remain, and lets it go with the last of them', async () => {
+    const saveNow = jest.fn()
+    const harness = createTerminalHarness({ sessionStateSaveNow: saveNow })
+    const terminalDeps = harness.deps.terminal
+    if (!terminalDeps) throw new Error('harness has no terminal deps')
+    terminalDeps.getShellPath = () => '/bin/zsh'
+    const task = await harness.manager.startRun(makeTaskFile(), { mode: 'terminal' })
+    const taskTerminal = harness.terminal.last
+    const shell = harness.manager.startShellSession({ parentRunId: task.id })
+    const shellTerminal = harness.terminal.last
+    taskTerminal.emitData('task screen')
+    taskTerminal.exit({ status: 'stopped', exitCode: null, signal: 'SIGTERM' })
+    await flushPromises()
+
+    harness.manager.releaseRun(task.id)
+
+    expect(harness.manager.getRun(task.id)).toMatchObject({ status: 'stopped', viewClosed: true })
+    const saved = saveNow.mock.calls.at(-1)?.[0] as Array<{
+      record: { id: string }
+      terminalReplay?: string
+    }>
+    expect(saved.map((snapshot) => snapshot.record.id)).toEqual([task.id, shell.id])
+    // Kept as a row only: its screen is not saved.
+    expect(saved[0]?.terminalReplay).toBeUndefined()
+
+    shellTerminal.exit({ status: 'succeeded', exitCode: 0, signal: null })
+    await flushPromises()
+    harness.manager.releaseRun(shell.id)
+
+    expect(harness.manager.getRuns()).toEqual([])
+    expect(saveNow).toHaveBeenLastCalledWith([])
   })
 
   test('broker give-up on a LIVE run marks it interrupted instead of leaving it running forever', async () => {

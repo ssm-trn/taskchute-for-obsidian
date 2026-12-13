@@ -5,20 +5,20 @@ import {
   AiTaskManager,
   INTERRUPTED_RUN_ERROR_MESSAGE,
   type AiTaskManagerDeps,
-} from '../../../src/features/ai-task/services/AiTaskManager'
+} from '@/features/ai-task/services/AiTaskManager'
 import {
   AI_RUN_SESSION_SAVE_IDLE_DELAY_MS,
   AiRunSessionStateStore,
   type AiRunSessionSnapshot,
-} from '../../../src/features/ai-task/services/AiRunSessionStateStore'
+} from '@/features/ai-task/services/AiRunSessionStateStore'
 import type {
   AiRunCallbacks,
   AiRunRequest,
-} from '../../../src/features/ai-task/services/dispatchers/Dispatcher'
+} from '@/features/ai-task/services/dispatchers/Dispatcher'
 import type {
   TerminalRunCallbacks,
   TerminalRunHandle,
-} from '../../../src/features/ai-task/services/dispatchers/TerminalDispatcher'
+} from '@/features/ai-task/services/dispatchers/TerminalDispatcher'
 
 function restoredSnapshot(
   overrides: Partial<AiRunSessionSnapshot> = {},
@@ -62,6 +62,7 @@ function createDeps(
     dispatchers: {
       claude: { start: jest.fn(() => ({ pid: 1, stop: jest.fn() })) },
       codex: { start: jest.fn(() => ({ pid: 2, stop: jest.fn() })) },
+      cursor: { start: jest.fn(() => ({ pid: 3, stop: jest.fn() })) },
     },
     binaryLocator: { resolve: jest.fn(async () => '/bin/claude') },
     logWriter: {
@@ -245,13 +246,59 @@ describe('AiTaskManager persisted session restore', () => {
     captured.callbacks?.onUnavailable?.()
     await new Promise((resolve) => setTimeout(resolve, 0))
 
+    // The interrupted notice rides on the record, never in the transcript,
+    // and is quiet: it is about a run restored at startup.
     expect(writeTerminalRunLog).toHaveBeenCalledWith(
       expect.objectContaining({
         id: 'restored-run',
         status: 'interrupted',
+        terminalNotice: expect.objectContaining({ kind: 'interrupted', quiet: true }),
       }),
       'RESTORED FALLBACK\n',
     )
+  })
+
+  test('a restored run lost after its reattach was confirmed is announced again', () => {
+    const captured: { callbacks?: TerminalRunCallbacks } = {}
+    const snapshot = restoredSnapshot({
+      record: {
+        ...restoredSnapshot().record,
+        terminalSessionId: 'restored-run',
+      },
+    })
+    const deps = createDeps([snapshot])
+    deps.terminal = {
+      dispatcher: {
+        isPersistent: true,
+        start: jest.fn(),
+        attach: jest.fn((_sessionId, nextCallbacks) => {
+          captured.callbacks = nextCallbacks
+          return { sessionId: 'restored-run', write: jest.fn(), stop: jest.fn() }
+        }),
+      },
+      isSupported: () => true,
+      makeTempFilePath: jest.fn(),
+      readAndDeleteFile: jest.fn(async () => ''),
+    }
+    const manager = new AiTaskManager(deps)
+
+    captured.callbacks?.onConnectionLost?.()
+    expect(manager.getRun('restored-run')?.terminalNotice).toMatchObject({
+      kind: 'connection-lost',
+      quiet: true,
+    })
+
+    captured.callbacks?.onAttached?.(4242)
+    captured.callbacks?.onConnectionLost?.()
+    expect(manager.getRun('restored-run')?.terminalNotice).toMatchObject({
+      kind: 'connection-lost',
+      quiet: false,
+    })
+    captured.callbacks?.onUnavailable?.()
+    expect(manager.getRun('restored-run')?.terminalNotice).toMatchObject({
+      kind: 'interrupted',
+      quiet: false,
+    })
   })
 
   test('never overwrites post-attach live data with an older persisted fallback replay', async () => {
@@ -328,6 +375,30 @@ describe('AiTaskManager persisted session restore', () => {
         needsTaskStateReconciliation: true,
       }),
     ])
+  })
+
+  test('a shell restored as interrupted drops the name of the program that ran in it (LEV-376)', () => {
+    const snapshot = restoredSnapshot()
+    const deps = createDeps([
+      {
+        ...snapshot,
+        record: {
+          ...snapshot.record,
+          id: 'restored-shell',
+          host: 'shell',
+          taskPath: '',
+          taskName: 'Terminal',
+          terminalTitle: 'ID63 書き直し',
+          terminalLabel: 'ID63 書き直し',
+        },
+      },
+    ])
+    const manager = new AiTaskManager(deps)
+    const record = manager.getRun('restored-shell')
+
+    expect(record?.status).toBe('interrupted')
+    expect(record?.terminalTitle).toBeUndefined()
+    expect(record?.terminalLabel).toBeUndefined()
   })
 
   test('shares one interrupted timer repair promise with every mounted view', async () => {
@@ -442,6 +513,88 @@ describe('AiTaskManager persisted session restore', () => {
 
     expect(manager.getRuns()).toEqual([])
     expect(saveNow).toHaveBeenCalledWith([])
+  })
+
+  // LEV-382: a task whose tab was closed stays the row of the terminals
+  // beside it across a reload, and only while one of them came back.
+  test('restores a stopped run kept for the terminals beside it, and lets it go with the last of them', () => {
+    const parent = restoredSnapshot({
+      record: {
+        ...restoredSnapshot().record,
+        status: 'stopped',
+        endedAt: 2_000,
+        viewClosed: true,
+      },
+    })
+    const shell = restoredSnapshot({
+      record: {
+        ...restoredSnapshot().record,
+        id: 'restored-shell',
+        taskPath: '',
+        taskName: 'Terminal',
+        host: 'shell',
+        status: 'succeeded',
+        endedAt: 2_500,
+        exitCode: 0,
+        parentRunId: 'restored-run',
+      },
+    })
+    const deps = createDeps([parent, shell])
+    const manager = new AiTaskManager(deps)
+
+    expect(manager.getRun('restored-run')).toMatchObject({ status: 'stopped', viewClosed: true })
+    expect(manager.getRun('restored-shell')).toBeDefined()
+
+    manager.releaseRun('restored-shell')
+
+    expect(manager.getRuns()).toEqual([])
+    expect(deps.sessionState.saveNow).toHaveBeenLastCalledWith([])
+  })
+
+  test('drops a run kept for the terminals beside it when none of them came back', () => {
+    const parent = restoredSnapshot({
+      record: {
+        ...restoredSnapshot().record,
+        status: 'succeeded',
+        endedAt: 2_000,
+        exitCode: 0,
+        viewClosed: true,
+      },
+    })
+    const deps = createDeps([parent])
+    const manager = new AiTaskManager(deps)
+
+    expect(manager.getRuns()).toEqual([])
+    expect(deps.sessionState.saveNow).toHaveBeenCalledWith([])
+  })
+
+  // LEV-385: a terminal whose run did not come back with it (a stopped run
+  // is not kept by a reload inside its persist window) owns itself, so the
+  // pane gives it a row of its own instead of hiding it under none.
+  test('a terminal whose parent run did not come back belongs to no run', () => {
+    const shell = restoredSnapshot({
+      record: {
+        ...restoredSnapshot().record,
+        id: 'restored-shell',
+        taskPath: '',
+        taskName: 'Terminal',
+        host: 'shell',
+        status: 'succeeded',
+        endedAt: 2_500,
+        exitCode: 0,
+        parentRunId: 'gone-run',
+      },
+    })
+    const deps = createDeps([shell])
+    const manager = new AiTaskManager(deps)
+
+    expect(manager.getRun('restored-shell')).toBeDefined()
+    expect(manager.getRun('restored-shell')?.parentRunId).toBeUndefined()
+    const saved = (deps.sessionState.saveNow as jest.Mock).mock.calls.at(-1)?.[0] as
+      | Array<{ record: { id: string; parentRunId?: string } }>
+      | undefined
+    expect(saved?.find((entry) => entry.record.id === 'restored-shell')?.record.parentRunId)
+      .toBeUndefined()
   })
 
   test('terminal output schedules the lazy save tier while other mutations stay prompt', () => {
@@ -642,7 +795,7 @@ describe('AiTaskManager persisted session restore', () => {
     deps.app.metadataCache.getFileCache = jest.fn(() => ({
       frontmatter: { ai_task: true },
     }))
-    deps.dispatchers = { claude: dispatcher, codex: dispatcher }
+    deps.dispatchers = { claude: dispatcher, codex: dispatcher, cursor: dispatcher }
     deps.timer = {
       setTimeout: jest.fn(() => 1),
       clearTimeout: jest.fn(),

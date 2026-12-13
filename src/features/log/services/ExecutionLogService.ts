@@ -1,14 +1,14 @@
 import { normalizePath, TFile, TFolder } from 'obsidian'
 ;
-import type { TaskChutePluginLike } from '../../../types';
-import type { TaskInstance } from '../../../types';
-import { DeviceIdentityService } from '../../../services/DeviceIdentityService';
+import type { TaskChutePluginLike } from '@/types';
+import type { TaskInstance } from '@/types';
+import { DeviceIdentityService } from '@/services/DeviceIdentityService';
 import {
   createEmptyTaskLogSnapshot,
   parseTaskLogSnapshot,
-} from '../../../utils/executionLogUtils';
-import { listFilesInFolder } from '../../../utils/vaultFiles';
-import type { TaskLogEntry } from '../../../types/ExecutionLog';
+} from '@/utils/executionLogUtils';
+import { listFilesInFolder } from '@/utils/vaultFiles';
+import type { TaskLogEntry } from '@/types/ExecutionLog';
 import {
   ExecutionLogDeltaWriter,
   type ExecutionLogDeltaOperation,
@@ -18,6 +18,26 @@ import {
 import { RecordsRebuilder, type RecordsRebuildStats } from './RecordsRebuilder';
 import { LogReconciler } from './LogReconciler';
 import { LOG_INBOX_FOLDER, LOG_INBOX_LEGACY_FOLDER } from '../constants';
+import { isMissingPathError } from '@/utils/missingPath';
+
+/**
+ * The daily total each plugin last wrote, kept per plugin rather than per
+ * service. Every TaskChute view builds its own service, so a cache on the
+ * service let a freshly opened view write the same total again. A host that
+ * rebuilds the view whenever a note changes (Hearth's plugin-view card) then
+ * looped: the write changed a note, the note change rebuilt the view, and the
+ * new view wrote again (LEV-408).
+ */
+const summaryTotalsWritten = new WeakMap<TaskChutePluginLike, Map<string, number>>();
+
+function summaryTotalsFor(plugin: TaskChutePluginLike): Map<string, number> {
+  let totals = summaryTotalsWritten.get(plugin);
+  if (!totals) {
+    totals = new Map<string, number>();
+    summaryTotalsWritten.set(plugin, totals);
+  }
+  return totals;
+}
 
 export class ExecutionLogService {
   private readonly deviceIdentity: DeviceIdentityService;
@@ -26,7 +46,8 @@ export class ExecutionLogService {
   private readonly recordsRebuilder: RecordsRebuilder;
   private reconcilePromise: Promise<void> | null = null;
   private reconcilePending = false;
-  private readonly summaryDeltaCache = new Map<string, number>();
+
+  private executedCache: { signature: string; paths: Set<string> } | null = null;
 
   constructor(private plugin: TaskChutePluginLike) {
     this.deviceIdentity = new DeviceIdentityService(plugin);
@@ -232,29 +253,51 @@ export class ExecutionLogService {
       return false;
     }
     const normalized = taskPath.trim();
-    const files = this.collectLogFiles();
-    for (const file of files) {
-      try {
-        const raw = await this.plugin.app.vault.read(file);
-        if (!raw) {
-          continue;
-        }
-        const snapshot = parseTaskLogSnapshot(raw);
-        const days = Object.values(snapshot.taskExecutions);
-        const hasMatch = days.some((entries) =>
-          Array.isArray(entries) &&
-          entries.some((entry) =>
-            entry && typeof entry === 'object' && 'taskPath' in entry && entry.taskPath === normalized,
-          ),
-        );
-        if (hasMatch) {
-          return true;
-        }
-      } catch (error) {
-        console.warn('[ExecutionLogService] Failed to inspect log file', file.path, error);
+    for (const file of this.collectLogFiles()) {
+      if ((await this.readLoggedTaskPaths(file)).has(normalized)) {
+        return true;
       }
     }
     return false;
+  }
+
+  /**
+   * Every task path with at least one execution, read in one pass over the
+   * logs. Reuses the last answer while no log file has changed.
+   */
+  async executedTaskPaths(): Promise<Set<string>> {
+    const files = this.collectLogFiles();
+    const signature = files.map((file) => `${file.path}:${file.stat?.mtime ?? 0}`).join('|');
+    if (this.executedCache && this.executedCache.signature === signature) {
+      return new Set(this.executedCache.paths);
+    }
+    const paths = new Set<string>();
+    for (const file of files) {
+      for (const path of await this.readLoggedTaskPaths(file)) paths.add(path);
+    }
+    this.executedCache = { signature, paths };
+    return new Set(paths);
+  }
+
+  /** The task paths one log file has executions for; empty when it can't be read. */
+  private async readLoggedTaskPaths(file: TFile): Promise<Set<string>> {
+    const paths = new Set<string>();
+    try {
+      const raw = await this.plugin.app.vault.read(file);
+      if (!raw) return paths;
+      const snapshot = parseTaskLogSnapshot(raw);
+      for (const entries of Object.values(snapshot.taskExecutions)) {
+        if (!Array.isArray(entries)) continue;
+        for (const entry of entries) {
+          if (entry && typeof entry === 'object' && typeof entry.taskPath === 'string' && entry.taskPath) {
+            paths.add(entry.taskPath);
+          }
+        }
+      }
+    } catch (error) {
+      console.warn('[ExecutionLogService] Failed to inspect log file', file.path, error);
+    }
+    return paths;
   }
 
   async updateDailySummaryTotals(dateKey: string, totalTasks: number): Promise<void> {
@@ -269,11 +312,11 @@ export class ExecutionLogService {
       return;
     }
 
-    const cached = this.summaryDeltaCache.get(dateKey);
-    if (cached === totalTasks) {
+    const written = summaryTotalsFor(this.plugin);
+    if (written.get(dateKey) === totalTasks) {
       return;
     }
-    this.summaryDeltaCache.set(dateKey, totalTasks);
+    written.set(dateKey, totalTasks);
 
     const monthKey = `${year}-${month}`;
     await this.appendDeltaRecord({
@@ -356,7 +399,10 @@ export class ExecutionLogService {
             }
           }
         } catch (error) {
-          console.warn('[ExecutionLogService] Failed to list delta inbox', inboxPath, error);
+          // No inbox yet means no deltas, not a failure.
+          if (!isMissingPathError(error)) {
+            console.warn('[ExecutionLogService] Failed to list delta inbox', inboxPath, error);
+          }
         }
       }
     }

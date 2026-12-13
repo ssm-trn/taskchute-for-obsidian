@@ -1,16 +1,24 @@
+import { isGoalFeatureEnabled } from '@/features/goal/GoalConfig'
+import { openGoalTree } from '@/features/goal/registerGoalCommands'
 import { App, Notice, WorkspaceLeaf } from 'obsidian'
-import type { TaskChutePluginLike } from '../../types'
-import RoutineManagerModal from '../../features/routine/modals/RoutineManagerModal'
+import type { TaskChutePluginLike } from '@/types'
+import RoutineManagerModal from '@/features/routine/modals/RoutineManagerModal'
 import NavigationLogController from './NavigationLogController'
 import NavigationReviewController from './NavigationReviewController'
 import NavigationRoutineController from './NavigationRoutineController'
 import NavigationSettingsController from './NavigationSettingsController'
-import { VIEW_TYPE_PROJECT_BOARD } from '../../types'
-import type { RoutineTaskShape } from '../../types/routine'
-import RecipeManagerModal from '../../features/recipe/modals/RecipeManagerModal'
+import { VIEW_TYPE_PROJECT_BOARD } from '@/types'
+import type { RoutineTaskShape } from '@/types/routine'
+import RecipeManagerModal from '@/features/recipe/modals/RecipeManagerModal'
+import { t, type ScopedTranslator } from '@/i18n'
+import { showLeaf } from '@/utils/showLeaf'
+import {
+  ensureProjectBase,
+  isBasesKanbanSupported,
+} from '@/features/project/services/ProjectBasesKanban'
 
 export interface NavigationSectionHost {
-  tv: (key: string, fallback: string, vars?: Record<string, string | number>) => string
+  tv: ScopedTranslator<'taskChuteView'>
   app: App
   plugin: TaskChutePluginLike
   navigationState: { selectedSection: NavigationSection | null; isOpen: boolean }
@@ -22,7 +30,7 @@ export interface NavigationSectionHost {
   leaf: WorkspaceLeaf
 }
 
-export type NavigationSection = 'routine' | 'recipes' | 'projects' | 'review' | 'log' | 'settings'
+export type NavigationSection = 'routine' | 'goals' | 'recipes' | 'projects' | 'review' | 'log' | 'settings'
 
 interface NavigationCallbacks {
   closeNavigation: () => void
@@ -81,12 +89,26 @@ export default class NavigationSectionController {
       new NavigationSettingsController({
         app: this.host.app,
         pluginId: this.host.plugin.manifest?.id ?? 'taskchute-plus',
-        notifyFailure: (message) => new Notice(this.host.tv('settings.openFailed', message)),
+        notifyFailure: (message) => new Notice(t('settings.openFailed', message)),
       })
   }
 
   async handleNavigationItemClick(section: NavigationSection): Promise<void> {
+    if (section === 'goals') {
+      // LEV-426: only offered while goals are on.
+      if (isGoalFeatureEnabled(this.host.plugin.settings)) {
+        await openGoalTree(this.host.plugin).catch((error: unknown) => {
+          console.error('[Navigation] Failed to open the goal tree:', error)
+        })
+      }
+      this.callbacks.closeNavigation()
+      return
+    }
     if (section === 'projects') {
+      if (await this.openProjectBase()) {
+        this.callbacks.closeNavigation()
+        return
+      }
       this.openProjectBoard()
       this.callbacks.closeNavigation()
       return
@@ -128,13 +150,53 @@ export default class NavigationSectionController {
       this.callbacks.closeNavigation()
       return
     }
-    const sectionKey = section as string
+    const sectionKey = section as NavigationSection
     const label = this.host.tv(`navigation.${sectionKey}`, sectionKey)
     new Notice(this.host.tv('notices.sectionWip', '{section} is under construction', { section: label }))
   }
 
   renderRoutineList(): void {
     this.routineController.renderRoutineList()
+  }
+
+  /**
+   * Opens the projects' Bases kanban when that is the chosen view and this
+   * Obsidian has it. False sends the caller to TaskChute's own board — which
+   * also explains an unset project folder.
+   */
+  private async openProjectBase(): Promise<boolean> {
+    const { plugin, app } = this.host
+    if (plugin.settings.projectBoardView !== 'bases' || !isBasesKanbanSupported()) return false
+    const folder = plugin.pathManager.getProjectFolderPath()
+    if (!folder) return false
+    try {
+      const file = await ensureProjectBase(
+        app,
+        folder,
+        t('settings.projectCandidates.heading', 'Projects'),
+      )
+      const open = app.workspace
+        .getLeavesOfType('bases')
+        .find((leaf) => (leaf.view as { file?: { path?: string } }).file?.path === file.path)
+      const leaf = open ?? app.workspace.getLeaf(true)
+      if (!open) await leaf.openFile(file)
+      // With the Bases core plugin off, a .base file has no view to open in.
+      if (leaf.view.getViewType() !== 'bases') {
+        if (!open) leaf.detach()
+        new Notice(
+          t(
+            'projectBoard.basesUnavailable',
+            'Turn on the Bases core plugin to open projects as a kanban. Showing the TaskChute board instead.',
+          ),
+        )
+        return false
+      }
+      await showLeaf(app.workspace, leaf)
+      return true
+    } catch (error) {
+      console.error('[Navigation] Failed to open the projects base:', error)
+      return false
+    }
   }
 
   private openProjectBoard(): void {
@@ -144,20 +206,14 @@ export default class NavigationSectionController {
     if (!leaf) {
       console.error('[Navigation] No workspace leaf available')
       new Notice(
-        this.host.tv('projectBoard.errors.genericTitle', 'Unable to load projects'),
+        t('projectBoard.errors.genericTitle', 'Unable to load projects'),
       )
       return
     }
-    void leaf.setViewState({ type: VIEW_TYPE_PROJECT_BOARD, active: true }).then(() => {
-      if (typeof workspace.revealLeaf === 'function') {
-        void workspace.revealLeaf(leaf)
-      } else {
-        workspace.setActiveLeaf(leaf)
-      }
-    }).catch((error: unknown) => {
+    void leaf.setViewState({ type: VIEW_TYPE_PROJECT_BOARD, active: true }).then(() => showLeaf(workspace, leaf)).catch((error: unknown) => {
       console.error('[Navigation] Failed to open project board view:', error)
       new Notice(
-        this.host.tv('projectBoard.errors.genericTitle', 'Unable to load projects'),
+        t('projectBoard.errors.genericTitle', 'Unable to load projects'),
       )
     })
   }

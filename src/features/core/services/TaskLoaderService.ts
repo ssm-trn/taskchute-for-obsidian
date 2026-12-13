@@ -1,8 +1,8 @@
-import { Notice, TFile, TAbstractFile } from 'obsidian'
+import { Notice, TFile, TAbstractFile, getFrontMatterInfo, parseYaml } from 'obsidian'
 import type { App, CachedMetadata } from 'obsidian'
-import RoutineService from '../../routine/services/RoutineService'
-import { getScheduledTime } from '../../../utils/fieldMigration'
-import { normalizeReminderTime } from '../../reminder/services/ReminderFrontmatterService'
+import RoutineService from '@/features/routine/services/RoutineService'
+import { getScheduledTime } from '@/utils/fieldMigration'
+import { normalizeReminderTime } from '@/features/reminder/services/ReminderFrontmatterService'
 import {
   DayState,
   DeletedInstance,
@@ -11,18 +11,18 @@ import {
   RoutineFrontmatter,
   TaskData,
   TaskInstance,
-} from '../../../types'
-import type { RoutineWeek, RoutineMonthday } from '../../../types/TaskFields'
-import DayStateStoreService from '../../../services/DayStateStoreService'
-import { extractTaskIdFromFrontmatter } from '../../../services/TaskIdManager'
-import { isDeleted as isDeletedEntry, isHidden as isHiddenEntry, isLegacyDeletionEntry, getEffectiveDeletedAt } from '../../../services/dayState/conflictResolver'
-import type { SectionConfigService } from '../../../services/SectionConfigService'
-import { normalizeRecipeReference } from '../../recipe/services/RecipeService'
-import { t } from '../../../i18n'
-import { listFilesInFolder } from '../../../utils/vaultFiles'
-import { resolveTaskDisplayTitle } from '../../../utils/taskDisplayTitle'
-import { readAiTaskConfig } from '../../ai-task/services/AiTaskFrontmatterReader'
-import { readObsidianTaskLinkConfig } from '../../ai-task/services/ObsidianTaskLinkConfig'
+} from '@/types'
+import type { RoutineWeek, RoutineMonthday } from '@/types/TaskFields'
+import DayStateStoreService from '@/services/DayStateStoreService'
+import { extractTaskIdFromFrontmatter } from '@/services/TaskIdManager'
+import { isDeleted as isDeletedEntry, isHidden as isHiddenEntry, isLegacyDeletionEntry, getEffectiveDeletedAt } from '@/services/dayState/conflictResolver'
+import type { SectionConfigService } from '@/services/SectionConfigService'
+import { normalizeRecipeReference } from '@/features/recipe/services/RecipeService'
+import { t } from '@/i18n'
+import { listFilesInFolder } from '@/utils/vaultFiles'
+import { resolveTaskDisplayTitle } from '@/utils/taskDisplayTitle'
+import { readAiTaskConfig } from '@/features/ai-task/services/AiTaskFrontmatterReader'
+import { readObsidianTaskLinkConfig } from '@/features/ai-task/services/ObsidianTaskLinkConfig'
 
 interface TaskFrontmatterWithLegacy extends RoutineFrontmatter {
   estimatedMinutes?: number
@@ -41,6 +41,10 @@ interface TaskExecutionEntry {
   slotKey?: string
   startTime?: string
   stopTime?: string
+  executionComment?: string
+  comment?: string
+  focusLevel?: number
+  energyLevel?: number
   [key: string]: unknown
 }
 
@@ -51,6 +55,9 @@ interface NormalizedExecution {
   startTime?: string
   stopTime?: string
   instanceId?: string
+  executionComment?: string
+  focusLevel?: number
+  energyLevel?: number
 }
 
 interface DuplicatedRecord extends DuplicatedInstance {
@@ -282,8 +289,8 @@ export async function loadTasksForContext(context: TaskLoaderHost): Promise<void
     for (const file of taskFiles) {
       if (processedPaths.has(file.path)) continue
 
-      const frontmatter = getFrontmatter(context, file)
       const content = await context.app.vault.read(file)
+      const frontmatter = getFrontmatter(context, file) ?? parseFrontmatterFromContent(content)
       if (!isTaskFile(content, frontmatter)) continue
 
       const isActiveRoutine = frontmatter?.isRoutine === true &&
@@ -353,6 +360,15 @@ async function loadTodayExecutions(context: TaskLoaderHost, dateKey: string): Pr
       const slotKey = (rawSlotKey && sectionConfig.isValidSlotKey(rawSlotKey))
         ? rawSlotKey
         : sectionConfig.calculateSlotKeyFromTime(toStringField(entry.startTime)) ?? DEFAULT_SLOT_KEY
+      const executionComment = entry.executionComment !== undefined
+        ? toStringField(entry.executionComment)
+        : toStringField(entry.comment)
+      const focusLevel = typeof entry.focusLevel === 'number' && Number.isFinite(entry.focusLevel)
+        ? entry.focusLevel
+        : undefined
+      const energyLevel = typeof entry.energyLevel === 'number' && Number.isFinite(entry.energyLevel)
+        ? entry.energyLevel
+        : undefined
       return {
         taskTitle,
         taskPath: taskPath ?? '',
@@ -360,6 +376,9 @@ async function loadTodayExecutions(context: TaskLoaderHost, dateKey: string): Pr
         startTime: toStringField(entry.startTime),
         stopTime: toStringField(entry.stopTime),
         instanceId,
+        executionComment,
+        focusLevel,
+        energyLevel,
       }
     })
   } catch (error) {
@@ -420,6 +439,9 @@ function createTaskFromExecutions(
       stopTime: parseDateTime(execution.stopTime, dateKey),
       executedTitle: execution.taskTitle,
       createdMillis,
+      ...(execution.executionComment !== undefined ? { comment: execution.executionComment } : {}),
+      ...(execution.focusLevel !== undefined ? { focusLevel: execution.focusLevel } : {}),
+      ...(execution.energyLevel !== undefined ? { energyLevel: execution.energyLevel } : {}),
     }
 
     if (isVisibleInstance(context, instance.instanceId, taskData.path, dateKey, taskData.taskId)) {
@@ -440,6 +462,7 @@ async function createNonRoutineTask(
   file: TFile,
   metadata: TaskFrontmatterWithLegacy | undefined,
   dateKey: string,
+  options: { candidateOnly?: boolean } = {},
 ): Promise<void> {
   const isRoutineTask = metadata?.isRoutine === true
   const projectInfo = resolveProjectInfo(context, metadata)
@@ -467,7 +490,7 @@ async function createNonRoutineTask(
     taskId,
   }
 
-  context.tasks.push(taskData)
+  if (!options.candidateOnly) context.tasks.push(taskData)
 
   let rawStoredSlot: string | undefined
   if (isRoutineTask) {
@@ -528,7 +551,7 @@ async function createNonRoutineTask(
   const slotKey = storedSlot ?? context.getSectionConfig().calculateSlotKeyFromTime(getScheduledTime(metadata) || undefined) ?? DEFAULT_SLOT_KEY
   const instance: TaskInstance = {
     task: taskData,
-    instanceId: context.generateInstanceId(taskData, dateKey),
+    instanceId: baseInstanceId(file.path, dateKey),
     state: 'idle',
     slotKey,
     date: dateKey,
@@ -536,8 +559,36 @@ async function createNonRoutineTask(
   }
 
   if (isVisibleInstance(context, instance.instanceId, file.path, dateKey, taskData.taskId)) {
-    context.taskInstances.push(instance)
+    if (options.candidateOnly) {
+      context.linkedAiTaskCandidates?.push(instance)
+    } else {
+      context.taskInstances.push(instance)
+    }
   }
+}
+
+/**
+ * Loads one task note as a hidden candidate for `dateKey` (LEV-338): the
+ * instance it would have on that date, kept in `linkedAiTaskCandidates`
+ * instead of the visible list. Resolves null when the note is not a task, is
+ * a disabled routine, or is deleted/hidden on that date.
+ */
+export async function loadTaskCandidateForDate(
+  context: TaskLoaderHost,
+  file: TFile,
+  dateKey: string,
+): Promise<TaskInstance | null> {
+  const frontmatter = getFrontmatter(context, file)
+  if (!frontmatter) return null
+  context.linkedAiTaskCandidates ??= []
+  const candidates = context.linkedAiTaskCandidates
+  const before = candidates.length
+  if (frontmatter.isRoutine === true) {
+    await createRoutineTask(context, file, frontmatter, dateKey, { candidateOnly: true })
+  } else {
+    await createNonRoutineTask(context, file, frontmatter, dateKey, { candidateOnly: true })
+  }
+  return candidates.length > before ? candidates[candidates.length - 1] : null
 }
 
 function normalizeRoutineWeeks(metadata: TaskFrontmatterWithLegacy): RoutineWeek[] | undefined {
@@ -686,7 +737,7 @@ async function createRoutineTask(
   const slotKey = storedSlot ?? context.getSectionConfig().calculateSlotKeyFromTime(getScheduledTime(metadata) || undefined) ?? DEFAULT_SLOT_KEY
   const instance: TaskInstance = {
     task: taskData,
-    instanceId: context.generateInstanceId(taskData, dateKey),
+    instanceId: baseInstanceId(file.path, dateKey),
     state: 'idle',
     slotKey,
     date: dateKey,
@@ -1066,6 +1117,9 @@ async function addDuplicatedInstances(
           startTime: parseDateTime(matchedExecution.startTime, dateKey),
           stopTime: parseDateTime(matchedExecution.stopTime, dateKey),
           executedTitle: matchedExecution.taskTitle,
+          ...(matchedExecution.executionComment !== undefined ? { comment: matchedExecution.executionComment } : {}),
+          ...(matchedExecution.focusLevel !== undefined ? { focusLevel: matchedExecution.focusLevel } : {}),
+          ...(matchedExecution.energyLevel !== undefined ? { energyLevel: matchedExecution.energyLevel } : {}),
         } : {}),
       }
 
@@ -1335,6 +1389,25 @@ function getFrontmatter(context: TaskLoaderHost, file: TFile): TaskFrontmatterWi
   return cache?.frontmatter as TaskFrontmatterWithLegacy | undefined
 }
 
+/**
+ * The note's own frontmatter, for when the metadata cache has none. Right
+ * after a note is rewritten (the task IDs written at startup, an edit from
+ * another device) Obsidian re-reads it, and meanwhile getFileCache() has no
+ * frontmatter: a list loaded then would see no `tags: task` and leave the
+ * task out until the next reload.
+ */
+function parseFrontmatterFromContent(content: string): TaskFrontmatterWithLegacy | undefined {
+  const info = getFrontMatterInfo(content)
+  if (!info.exists) return undefined
+  try {
+    const parsed: unknown = parseYaml(info.frontmatter)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+    return parsed as TaskFrontmatterWithLegacy
+  } catch {
+    return undefined
+  }
+}
+
 export function isTaskFile(
   content: string,
   frontmatter: Pick<TaskFrontmatterWithLegacy, 'tags' | 'estimatedMinutes'> | undefined,
@@ -1368,6 +1441,18 @@ function getTaskFiles(context: TaskLoaderHost): TFile[] {
 
 function toStringField(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value : undefined
+}
+
+/**
+ * The id of a task's own instance for a day: the one the loader makes for a
+ * task that has not run that day. It is the same on every load, so anything
+ * keyed by it — comments, a temporary deletion, a hidden instance — still
+ * finds it after the view reloads (a random id here lost them on reload).
+ * Duplicates, moves and runs keep their own stored ids. The `path_date_` shape
+ * matches the ids generated elsewhere, which some readers parse.
+ */
+export function baseInstanceId(path: string, dateKey: string): string {
+  return `${path}_${dateKey}_base`
 }
 
 function derivePathFromInstanceId(instanceId: string | undefined): string | undefined {

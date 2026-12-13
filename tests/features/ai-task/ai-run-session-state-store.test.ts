@@ -8,7 +8,8 @@ import {
   AiRunSessionStateStore,
   type AiRunSessionSnapshot,
   type AiRunSessionTimer,
-} from '../../../src/features/ai-task/services/AiRunSessionStateStore'
+} from '@/features/ai-task/services/AiRunSessionStateStore'
+import { AI_TASK_HOSTS } from '@/features/ai-task/types'
 
 function createSnapshot(overrides: Partial<AiRunSessionSnapshot> = {}): AiRunSessionSnapshot {
   return {
@@ -112,6 +113,86 @@ describe('AiRunSessionStateStore', () => {
       expect.objectContaining({ version: 1 }),
     )
     expect(restored).toEqual([snapshot])
+  })
+
+  test('a shell session keeps its tab name across a reload; other runs carry none (LEV-376)', () => {
+    let state: unknown = null
+    const store = new AiRunSessionStateStore({
+      loadLocalStorage: () => state,
+      saveLocalStorage: (_key: string, value: unknown) => {
+        state = value
+      },
+    })
+    const shell = createSnapshot({
+      record: {
+        id: 'shell-1',
+        taskPath: '',
+        taskName: 'ターミナル',
+        host: 'shell',
+        status: 'running',
+        mode: 'terminal',
+        startedAt: 1_000,
+        events: [],
+        terminalTitle: 'ID63 書き直し',
+        terminalLabel: 'ID63 書き直し',
+      },
+    })
+    const task = createSnapshot({
+      record: {
+        ...createSnapshot().record,
+        terminalTitle: 'not a shell',
+        terminalLabel: 'not a shell',
+      },
+    })
+
+    const ended = createSnapshot({
+      record: { ...shell.record, id: 'shell-2', status: 'succeeded' },
+    })
+
+    store.saveNow([shell, task, ended])
+    const [restoredShell, restoredTask, restoredEnded] = store.load()
+
+    expect(restoredShell?.record).toMatchObject({
+      terminalTitle: 'ID63 書き直し',
+      terminalLabel: 'ID63 書き直し',
+    })
+    expect(restoredTask?.record.terminalTitle).toBeUndefined()
+    expect(restoredTask?.record.terminalLabel).toBeUndefined()
+    // An ended session runs nothing: no name about a program survives.
+    expect(restoredEnded?.record.status).toBe('succeeded')
+    expect(restoredEnded?.record.terminalTitle).toBeUndefined()
+    expect(restoredEnded?.record.terminalLabel).toBeUndefined()
+  })
+
+  test('a stopped run comes back only when it was kept for the terminals beside it (LEV-382)', () => {
+    let state: unknown = null
+    const store = new AiRunSessionStateStore({
+      loadLocalStorage: () => state,
+      saveLocalStorage: (_key: string, value: unknown) => {
+        state = value
+      },
+    })
+    const kept = createSnapshot({
+      record: { ...createSnapshot().record, id: 'kept', status: 'stopped', viewClosed: true },
+    })
+    const stopped = createSnapshot({
+      record: { ...createSnapshot().record, id: 'stopped', status: 'stopped' },
+    })
+    const notTrue = createSnapshot({
+      record: {
+        ...createSnapshot().record,
+        id: 'not-true',
+        status: 'succeeded',
+        viewClosed: 'yes' as unknown as boolean,
+      },
+    })
+
+    store.saveNow([kept, stopped, notTrue])
+    const restored = store.load()
+
+    expect(restored.map((snapshot) => snapshot.record.id)).toEqual(['kept', 'not-true'])
+    expect(restored[0]?.record).toMatchObject({ status: 'stopped', viewClosed: true })
+    expect(restored[1]?.record.viewClosed).toBeUndefined()
   })
 
   test('default save deadline stays on the root window when popout focus changes', () => {
@@ -391,6 +472,27 @@ describe('AiRunSessionStateStore', () => {
       kind: 'elision',
       omittedCount: 101,
     })
+  })
+
+  test("restores runs of every agent and shell sessions, and drops an unknown host", () => {
+    const run = (id: string, host: string) =>
+      createSnapshot({ record: { ...createSnapshot().record, id, host } as AiRunSessionSnapshot['record'] })
+    const state = {
+      version: 1,
+      runs: [
+        ...AI_TASK_HOSTS.map((host) => run(`run-${host}`, host)),
+        run('run-shell', 'shell'),
+        run('run-unknown', 'not-an-agent'),
+      ],
+    }
+    const store = new AiRunSessionStateStore({
+      loadLocalStorage: () => state,
+      saveLocalStorage: () => undefined,
+    })
+
+    expect(store.load().map((snapshot) => snapshot.record.host).sort()).toEqual(
+      [...AI_TASK_HOSTS, 'shell'].sort(),
+    )
   })
 
   test('never evicts an old active run behind twelve newer finished runs', () => {

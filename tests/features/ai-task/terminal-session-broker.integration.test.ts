@@ -15,9 +15,9 @@ import {
   getTerminalBrokerDescriptorPath,
   TerminalSessionBrokerClient,
   type TerminalBrokerSessionCallbacks,
-} from '../../../src/features/ai-task/services/TerminalSessionBroker'
-import { NodeProcessGateway } from '../../../src/features/ai-task/services/NodeProcessGateway'
-import { describePosix, testWithBinaries } from '../../support/platform'
+} from '@/features/ai-task/services/TerminalSessionBroker'
+import { NodeProcessGateway } from '@/features/ai-task/services/NodeProcessGateway'
+import { describePosix, testWithBinaries } from '@tests/support/platform'
 import {
   deferred,
   ownerPidFiles,
@@ -108,7 +108,12 @@ describePosix('TerminalSessionBrokerClient integration', () => {
     await client.shutdown()
   })
 
-  test('a second renderer client attaches to the same live process and can type', async () => {
+  // The Windows launch hands the broker its program through stdin behind a
+  // short loader (ProgramPipeLoaderSource); it must behave the same.
+  test.each([
+    ['-e', undefined],
+    ['stdin loader', 'win32'],
+  ])('a second renderer client attaches to the same live process and can type (%s)', async (_launch, platform) => {
     const unique = `${process.pid}-${Date.now()}-${Math.random()}`
     const identity = `broker-integration-${unique}`
     const sessionId = `session-${process.pid}-${Date.now()}`
@@ -130,6 +135,7 @@ describePosix('TerminalSessionBrokerClient integration', () => {
     }
     const firstClient = new TerminalSessionBrokerClient({
       identity,
+      platform,
       log: (level, ...args) => logs.push(`${level}:${args.map(String).join(' ')}`),
     })
 
@@ -198,6 +204,62 @@ describePosix('TerminalSessionBrokerClient integration', () => {
     expect(secondOutput).toContain('READY')
     expect(secondOutput).toContain('ECHO:after-reload')
     expect(logs.filter((line) => line.includes('Spawn failed'))).toEqual([])
+  })
+
+  // A Windows terminal is the ConPTY host, which reads keys and resizes as
+  // frames on its stdio 3 (controlPipe). This target decodes those frames.
+  test('a controlPipe session gets keys and sizes as frames on stdio 3', async () => {
+    const unique = `conpty-frames-${process.pid}-${Date.now()}-${Math.random()}`
+    const identity = `broker-integration-${unique}`
+    const sessionId = `session-${process.pid}-${Date.now()}`
+    const transcriptPath = `/tmp/taskchute-broker-integration-${unique}.log`
+    const decoder = [
+      "const s = new (require('net').Socket)({ fd: 3, readable: true, writable: false });",
+      "let b = Buffer.alloc(0); console.log('READY');",
+      "s.on('data', d => { b = Buffer.concat([b, d]);",
+      "  while (b.length >= 5 && b.length >= 5 + b.readUInt32BE(1)) {",
+      "    const p = b.subarray(5, 5 + b.readUInt32BE(1));",
+      "    if (b[0] === 1) console.log('KEY:' + p.toString('utf8').trim());",
+      "    if (b[0] === 2) console.log('SIZE:' + p.readUInt16BE(0) + 'x' + p.readUInt16BE(2));",
+      "    if (p.toString('utf8').includes('bye')) process.exit(0);",
+      "    b = b.subarray(5 + p.length); } });",
+    ].join('\n')
+    const ready = deferred<void>()
+    const framed = deferred<void>()
+    const exited = deferred<void>()
+    let output = ''
+    const client = new TerminalSessionBrokerClient({ identity })
+
+    client.start(
+      sessionId,
+      {
+        command: process.execPath,
+        args: ['-e', decoder],
+        env: { ...process.env },
+        stdinMode: 'pipe',
+        controlPipe: true,
+      },
+      transcriptPath,
+      undefined,
+      {
+        onData: (data) => {
+          output += data
+          if (output.includes('READY')) ready.resolve()
+          if (output.includes('KEY:héllo') && output.includes('SIZE:120x40')) framed.resolve()
+        },
+        onExit: (outcome) => {
+          if (outcome.status === 'succeeded') exited.resolve()
+          else exited.reject(new Error(`Unexpected exit: ${outcome.status}`))
+        },
+      },
+    )
+    await withTimeout(ready.promise)
+    client.write(sessionId, 'héllo\n')
+    client.resize(sessionId, 120, 40)
+    await withTimeout(framed.promise)
+    client.write(sessionId, 'bye\n')
+    await withTimeout(exited.promise)
+    await client.shutdown()
   })
 
   test('deferred app-exit shutdown is canceled by a reloading renderer', async () => {
@@ -445,31 +507,40 @@ describePosix('TerminalSessionBrokerClient integration', () => {
       await withTimeout(firstAttached.promise)
       await withTimeout(ready.promise)
 
-      // Prove activation has a bounded retry independent of any attach. The
-      // first dedicated control socket is failed deliberately; the second
-      // must claim generation 3 before this Promise resolves.
+      // Prove activation has a bounded retry independent of any attach. With
+      // a data connection the activation goes there (LEV-397), otherwise on a
+      // dedicated control socket. The first attempt is failed deliberately,
+      // whichever way it goes; a later one must claim generation 3 before
+      // this Promise resolves.
       const internal = client as unknown as {
         requestAuthenticatedDeferredShutdown: (
           ...args: unknown[]
         ) => Promise<void>
+        activateLeaseOnDataTransport: (...args: unknown[]) => Promise<boolean>
         socket: { destroy(): void } | null
       }
       const originalControl =
         internal.requestAuthenticatedDeferredShutdown.bind(client)
+      const originalData = internal.activateLeaseOnDataTransport.bind(client)
       let activationAttempts = 0
+      internal.activateLeaseOnDataTransport = (
+        ...args: unknown[]
+      ): Promise<boolean> => {
+        activationAttempts += 1
+        if (activationAttempts === 1) {
+          return Promise.reject(new Error('synthetic first activation loss'))
+        }
+        return Reflect.apply(originalData, client, args)
+      }
       internal.requestAuthenticatedDeferredShutdown = (
         ...args: unknown[]
       ): Promise<void> => {
         const command = args[1] as { op?: unknown } | undefined
-        if (
-          command?.op === 'activate-renderer-lease' &&
-          activationAttempts === 0
-        ) {
-          activationAttempts += 1
-          return Promise.reject(new Error('synthetic first activation loss'))
-        }
         if (command?.op === 'activate-renderer-lease') {
           activationAttempts += 1
+          if (activationAttempts === 1) {
+            return Promise.reject(new Error('synthetic first activation loss'))
+          }
         }
         return Reflect.apply(originalControl, client, args)
       }
@@ -883,7 +954,7 @@ describePosix('TerminalSessionBrokerClient integration', () => {
     writeFileSync(
       descriptorPath,
       JSON.stringify({
-        version: 1,
+        version: 2,
         port: stalePort,
         token: 'd'.repeat(64),
         // This PID is alive but is the Jest process, not the broker.
@@ -1756,6 +1827,53 @@ describePosix('TerminalSessionBrokerClient integration', () => {
     }
   })
 
+  // LEV-378: a child that closes after the broker removed the owner record
+  // must not bring the file back. appendFileSync created it again, readable by
+  // everyone, and the owner watchdog then refused to trust it and spun forever.
+  test('the Node ownership hook never recreates a removed owner record', async () => {
+    const unique = `owner-hook-recreate-${process.pid}-${Date.now()}-${Math.random()}`
+    const identity = `broker-integration-${unique}`
+    const exited = deferred<void>()
+    let output = ''
+    const client = new TerminalSessionBrokerClient({ identity })
+    const nodeCode =
+      "const cp=require('child_process');const fs=require('fs');" +
+      'const file=process.env.TASKCHUTE_BROKER_OWNER_PID_FILE;' +
+      "const child=cp.spawn('/bin/sleep',['0.3']);" +
+      // The broker removes the record when the session is done; do it early.
+      'fs.unlinkSync(file);' +
+      "child.on('close',()=>setTimeout(()=>{" +
+      "let mode='none';try{mode=(fs.statSync(file).mode&0o777).toString(8)}catch(_){}" +
+      "console.log('OWNER_FILE:'+mode)},100));"
+
+    try {
+      client.start(
+        `session-${unique}`,
+        {
+          command: '/bin/sh',
+          args: ['-c', `node -e ${JSON.stringify(nodeCode)}`],
+          env: { ...process.env },
+          stdinMode: 'pipe',
+        },
+        `/tmp/taskchute-broker-integration-${unique}.log`,
+        undefined,
+        {
+          onData: (data) => {
+            output += data
+          },
+          onExit: () => exited.resolve(),
+          onUnavailable: () =>
+            exited.reject(new Error('Owner-hook session was unavailable')),
+        },
+      )
+
+      await withTimeout(exited.promise)
+      expect(output).toContain('OWNER_FILE:none')
+    } finally {
+      await client.shutdown().catch(() => undefined)
+    }
+  })
+
   test('two renderer clients can shut down the same live broker concurrently', async () => {
     const unique = `concurrent-shutdown-${process.pid}-${Date.now()}-${Math.random()}`
     const identity = `broker-integration-${unique}`
@@ -1800,5 +1918,57 @@ describePosix('TerminalSessionBrokerClient integration', () => {
 
     expect(() => process.kill(childPid ?? -1, 0)).toThrow()
     expect(existsSync(getTerminalBrokerDescriptorPath(identity))).toBe(false)
+  })
+
+  test('a termination asked for twice, as data and control connections do, stays an interruption', async () => {
+    const unique = `double-termination-${process.pid}-${Date.now()}-${Math.random()}`
+    const identity = `broker-integration-${unique}`
+    const descriptorPath = getTerminalBrokerDescriptorPath(identity)
+    const sessionId = `session-${unique}`
+    const lease = {
+      rendererLeaseToken: 'double-termination-lease',
+      rendererLeaseOwnerId: 'double-termination-owner',
+      rendererLeaseGeneration: 1,
+    }
+    const ready = deferred<void>()
+    const client = new TerminalSessionBrokerClient({ identity, ...lease })
+    try {
+      client.start(
+        sessionId,
+        {
+          command: '/bin/sh',
+          args: ['-c', 'printf "READY\\n"; while :; do sleep 1; done'],
+          env: { ...process.env },
+          stdinMode: 'pipe',
+        },
+        `/tmp/taskchute-broker-integration-${unique}.log`,
+        undefined,
+        {
+          onData: (data) => {
+            if (data.includes('READY')) ready.resolve()
+          },
+          onExit: () => undefined,
+          onUnavailable: () => undefined,
+        },
+      )
+      await withTimeout(ready.promise)
+
+      // The client queues the request on its data connection and sends it
+      // again on a control connection; the broker may read them in any order.
+      const frame = { op: 'terminate-unavailable', sessionId, ...lease }
+      const [first, second] = await Promise.all([
+        sendRawBrokerFrame(descriptorPath, frame, 10_000),
+        sendRawBrokerFrame(descriptorPath, frame, 10_000),
+      ])
+      expect(first).toMatchObject({ type: 'terminated-unavailable', interrupted: true })
+      expect(second).toMatchObject({ type: 'terminated-unavailable', interrupted: true })
+      // Asked again after the session completed: still an interruption.
+      await expect(sendRawBrokerFrame(descriptorPath, frame, 10_000)).resolves.toMatchObject({
+        type: 'terminated-unavailable',
+        interrupted: true,
+      })
+    } finally {
+      await client.shutdown().catch(() => undefined)
+    }
   })
 })

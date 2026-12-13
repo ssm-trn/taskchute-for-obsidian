@@ -215,6 +215,26 @@ body.is-phone {
 .taskchute-calendar-export-modal .setting-item .setting-item-description:empty {
   display: none;
 }
+.taskchute-calendar-export-modal .setting-item-info.is-hidden {
+  display: none;
+}
+/* Project picker (a SuggestModal): the row that creates a project, and the
+   check on the task's current one. */
+.taskchute-project-picker .taskchute-project-picker__choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.taskchute-project-picker .taskchute-project-picker__choice.is-create {
+  color: var(--text-accent);
+}
+
+.taskchute-project-picker .taskchute-project-picker__current {
+  margin-left: auto;
+  color: var(--text-muted);
+}
+
 .taskchute-calendar-export-modal .setting-item.is-hidden {
   display: none;
   border-top: 0;
@@ -595,6 +615,11 @@ body.is-phone {
   display: none;
 }
 
+/* The type-change modal names the task in its title instead. */
+.task-name-group.hidden {
+  display: none;
+}
+
 .task-mode-label {
   font-size: 13px;
   font-weight: 600;
@@ -768,34 +793,6 @@ body.is-phone {
   color: var(--text-muted);
   font-size: 11px;
   line-height: 1.4;
-}
-
-.ai-task-recipe-select {
-  width: 100%;
-}
-
-.ai-task-recipe-preview {
-  padding: 8px 10px;
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--tc-radius-md);
-  background: var(--background-secondary);
-}
-
-.ai-task-recipe-preview > summary {
-  color: var(--text-muted);
-  cursor: pointer;
-  font-size: 12px;
-}
-
-.ai-task-recipe-preview > pre {
-  max-height: 180px;
-  margin: 8px 0 0;
-  overflow: auto;
-  color: var(--text-normal);
-  font-family: var(--font-monospace);
-  font-size: var(--font-ui-smaller);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 
 .ai-working-directory-select {
@@ -1016,15 +1013,13 @@ body.is-phone {
 }
 
 .ai-model-select__trigger-icon,
-.ai-model-select__chevron,
-.ai-model-select__add-icon {
+.ai-model-select__chevron {
   display: inline-flex;
   color: var(--text-muted);
 }
 
 .ai-model-select__trigger-icon svg,
-.ai-model-select__chevron svg,
-.ai-model-select__add-icon svg {
+.ai-model-select__chevron svg {
   width: 16px;
   height: 16px;
 }
@@ -1060,18 +1055,9 @@ body.is-phone {
   display: none;
 }
 
-.ai-model-select__section-heading {
-  padding: 8px 9px 4px;
-  color: var(--text-faint);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-}
-
 .ai-model-select__option {
   display: grid;
-  grid-template-columns: 20px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 7px;
   width: 100%;
@@ -1085,20 +1071,21 @@ body.is-phone {
   cursor: pointer;
 }
 
-.ai-model-select__option:hover,
-.ai-model-select__option.is-selected {
+/* Over core's `button:not(.clickable-icon)` (fixed height, shadow): a row is
+   as tall as its two lines. */
+.ai-model-select__menu .ai-model-select__option,
+.ai-model-select__footer .ai-model-select__refresh {
+  height: auto;
+  box-shadow: none;
+}
+
+.ai-model-select__option:hover {
   background: var(--background-modifier-hover);
 }
 
 .ai-model-select__selection-marker {
   display: inline-flex;
-  color: var(--text-muted);
-}
-
-.ai-model-select__menu
-  .ai-model-select__option.is-selected
-  .ai-model-select__selection-marker {
-  color: var(--text-accent);
+  color: var(--text-normal);
 }
 
 .ai-model-select__selection-marker svg {
@@ -1128,163 +1115,158 @@ body.is-phone {
   white-space: nowrap;
 }
 
-.ai-model-select__custom-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-}
-
-.ai-model-select__custom-actions {
-  display: inline-flex;
-  gap: 2px;
-  padding-right: 4px;
-}
-
-.ai-model-select__edit,
-.ai-model-select__delete {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 25px;
-  height: 25px;
-  padding: 4px;
-  border: 0;
-  border-radius: var(--tc-radius-sm);
-  background: transparent;
+.ai-model-select__trigger-sub {
   color: var(--text-muted);
-  cursor: pointer;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  white-space: nowrap;
 }
 
-.ai-model-select__edit:hover {
-  background: var(--background-modifier-hover);
-  color: var(--text-normal);
+/* A class, not `:has()`: Obsidian's review rejects `:has` for its cost. */
+.ai-model-select__trigger.has-sub {
+  grid-template-columns: 20px minmax(0, 1fr) auto 18px;
 }
 
-.ai-model-select__delete:hover {
-  background: var(--background-modifier-error-hover);
-  color: var(--text-error);
-}
-
-.ai-model-select__edit svg,
-.ai-model-select__delete svg {
-  width: 14px;
-  height: 14px;
-}
-
-.ai-model-select__add {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  width: 100%;
-  margin-top: 5px;
-  padding: 9px 8px 6px;
-  border: 0;
-  border-top: 1px solid var(--background-modifier-border);
-  background: transparent;
-  color: var(--text-accent);
-  text-align: left;
-  cursor: pointer;
-}
-
-.ai-model-select__add:hover {
-  color: var(--text-accent-hover);
-}
-
-/* This dialog is a plain Obsidian `Modal` now. It used to be a hand-rolled
-   full-screen overlay, and the frame, the backdrop and the scroll box that
-   went with that are core's job -- the rules that drew them a second time
-   inside core's own frame are gone, along with the `__content`, `__header` and
-   `__title*` markup no TS builds any more. */
-.ai-custom-model-modal__agent-icon {
-  display: inline-flex;
-  color: var(--text-accent);
-}
-
-.ai-custom-model-modal__agent-icon svg {
-  width: 18px;
-  height: 18px;
-}
-
-.ai-custom-model-modal__agent {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  margin-bottom: var(--size-4-3);
-  padding: 9px 11px;
-  border-radius: 7px;
-  background: var(--background-secondary);
-  color: var(--text-muted);
-}
-
-.ai-custom-model-modal__form {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.ai-custom-model-modal__label {
-  margin-top: 7px;
-  color: var(--text-normal);
-  font-weight: 500;
-}
-
-.ai-custom-model-modal__model-id,
-.ai-custom-model-modal__display-name,
-.ai-custom-model-modal__form > .ai-custom-model-modal__description {
-  width: 100%;
-  padding: 8px 10px;
-  border: 1px solid var(--background-modifier-border);
-  border-radius: var(--tc-radius-md);
-  background: var(--background-primary-alt);
-  color: var(--text-normal);
-}
-
-.ai-custom-model-modal__description {
-  min-height: 70px;
-  resize: vertical;
-}
-
-.ai-custom-model-modal__model-id:disabled {
-  opacity: 0.7;
-}
-
-.ai-custom-model-modal__help {
-  color: var(--text-muted);
-  font-size: 10px;
-}
-
-.ai-custom-model-modal__preview-wrap {
+/* The name wraps when long; a new model's badge sits after it. */
+.ai-model-select__option-title-row {
   display: flex;
   align-items: baseline;
-  gap: 8px;
-  margin-top: 6px;
-  padding: 9px 10px;
-  border-radius: var(--tc-radius-md);
-  background: var(--background-secondary);
+  gap: 6px;
+  min-width: 0;
 }
 
-.ai-custom-model-modal__preview-label {
-  color: var(--text-muted);
-  font-size: 11px;
-}
-
-.ai-custom-model-modal__preview {
-  color: var(--text-accent);
+.ai-model-select__option-title-row .ai-model-select__option-title {
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 
-.ai-custom-model-modal__error {
-  color: var(--text-error);
-  font-size: 11px;
+.ai-model-select__new {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: rgba(var(--color-green-rgb), 0.15);
+  color: var(--color-green);
+  font-size: 10px;
+  font-weight: 700;
 }
 
-.ai-custom-model-modal__error.is-hidden {
-  display: none;
+/* The ID passed to the CLI. Its end tells variants apart (-high, -fast), so
+   a long one is cut in the middle: the head shrinks, the tail stays. */
+.ai-model-select__option-id {
+  display: flex;
+  min-width: 0;
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+  font-size: 10.5px;
+}
+
+.ai-model-select__option-id-head {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-model-select__option-id-tail {
+  flex: none;
+  white-space: nowrap;
+}
+
+.ai-model-select__banner {
+  position: sticky;
+  z-index: 1;
+  top: -5px;
+  margin: -5px -5px 4px;
+  padding: 6px 10px;
+  font-size: var(--font-ui-smaller);
+}
+
+.ai-model-select__banner.is-fetching {
+  background: var(--background-secondary);
+  color: var(--text-accent);
+}
+
+.ai-model-select__banner.is-failed {
+  background: rgba(var(--color-orange-rgb), 0.15);
+  color: var(--color-orange);
+}
+
+/* The refresh button and when the list was got, kept in view below the list. */
+.ai-model-select__footer {
+  position: sticky;
+  bottom: -5px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 5px -5px -5px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+}
+
+.ai-model-select__footer-note {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.ai-model-select__refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--tc-radius-sm);
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-accent);
+  font-size: var(--font-ui-small);
+  cursor: pointer;
+}
+
+.ai-model-select__refresh:hover {
+  background: var(--background-modifier-hover);
+}
+
+.ai-model-select__refresh:disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.ai-model-select__refresh-icon {
+  display: inline-flex;
+}
+
+.ai-model-select__refresh-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+.ai-model-select__refresh:disabled .ai-model-select__refresh-icon {
+  animation: ai-model-select-spin 0.9s linear infinite;
+}
+
+@keyframes ai-model-select-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ai-model-select__refresh:disabled .ai-model-select__refresh-icon {
+    animation: none;
+  }
+}
+
+.ai-model-select__fetched-at {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
 }
 
 .ai-task-agent-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  /* One column per agent: Claude Code, Codex, Cursor. */
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -1364,6 +1346,73 @@ body.is-phone {
   gap: 14px;
   margin-top: 12px;
   padding: 0 10px;
+}
+
+/* Auto mode: trust the folder (opt-in), or a note for agents that ask once per folder. */
+.ai-task-trust {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-task-trust.hidden,
+.ai-task-trust__option.hidden,
+.ai-task-trust__notice.hidden {
+  display: none;
+}
+
+.ai-task-trust__option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.ai-task-trust__checkbox {
+  margin-top: 3px;
+  flex: none;
+}
+
+.ai-task-trust__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ai-task-trust__label {
+  color: var(--text-normal);
+}
+
+.ai-task-trust__hint {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.ai-task-trust__notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--tc-radius-md);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ai-task-trust__notice-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.ai-task-trust__dismiss {
+  flex: none;
+  padding: 0 4px;
+  font-size: 14px;
+  line-height: 1.2;
 }
 
 .task-restore-banner {
@@ -1573,10 +1622,6 @@ body.is-phone {
 
 .tc-accent-probe--background {
   color: var(--background-primary);
-}
-
-.is-hidden {
-  display: none;
 }
 
 /* ステータスバッジ */
@@ -2541,6 +2586,19 @@ body.is-phone .taskchute-modal .modal-button-container {
   font-size: 12px;
   color: var(--text-muted);
   font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Ratings keep one width whatever they hold, wide enough for five icons;
+   the execution time stays on one line. Name and comment take the rest and wrap. */
+.heatmap-detail-table :is(th, td):is(.heatmap-col-focus, .heatmap-col-energy) {
+  width: 8.5em;
+  min-width: 8.5em;
+  white-space: nowrap;
+}
+
+.heatmap-detail-table td.heatmap-detail-time {
+  white-space: nowrap;
 }
 
 .heatmap-detail-name {
@@ -2587,6 +2645,61 @@ body.is-phone .taskchute-modal .modal-button-container {
   color: var(--text-normal);
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* Comments from while a task ran, under the one written when it ended, and
+   the day's own comments under the table (LEV-412). */
+.heatmap-detail-comment-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.heatmap-detail-execution-comment + .heatmap-detail-comment-list {
+  margin-top: 6px;
+}
+
+.heatmap-detail-comment-list > li {
+  display: flex;
+  gap: 8px;
+}
+
+.heatmap-detail-comment-list > li > time {
+  flex: none;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.heatmap-detail-comment-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.heatmap-detail-day-comments {
+  margin-top: 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  font-size: 13px;
+}
+
+.heatmap-detail-day-comments__title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: var(--font-ui-medium);
+}
+
+.heatmap-detail-day-comments__count {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-weight: normal;
 }
 
 .heatmap-detail-placeholder,
@@ -2921,10 +3034,28 @@ body.is-phone .taskchute-modal .modal-button-container {
 
   /* The filter and the add action share one flex section so they read as a
      pair at comfortable widths. Here they belong on different rows, which a
-     single grid item cannot do, so the section stops being a box of its own
-     and hands its children straight to the grid. */
+     single flex box cannot do, so the section covers the whole header and
+     borrows its tracks (subgrid), and its children are placed on the header's
+     own lines. `display: contents` did the same, but Obsidian's plugin review
+     flags it as only partly supported. The section is transparent to the
+     pointer so it does not cover the drawer toggle and the date navigator
+     underneath it; its own controls take the pointer back. */
   .top-bar-container > .header-action-section.has-board-view-switch {
-    display: contents;
+    display: grid;
+    grid-column: 1 / -1;
+    grid-row: 1 / -1;
+    grid-template-columns: subgrid;
+    grid-template-rows: subgrid;
+    /* normal = the header's own gaps; the section's flex gap would offset
+       its children by a pixel. */
+    gap: normal;
+    align-items: center;
+    justify-self: stretch;
+    pointer-events: none;
+  }
+
+  .top-bar-container > .header-action-section.has-board-view-switch > * {
+    pointer-events: auto;
   }
 
   .top-bar-container.has-board-view-switch .add-task-button.repositioned {
@@ -3393,6 +3524,10 @@ body.is-phone .taskchute-modal .modal-button-container {
 .task-time-arrow {
   margin: 0 2px;
 }
+.task-time-arrow.is-hidden,
+.task-time-stop.is-hidden {
+  display: none;
+}
 .task-time-range.editable {
   cursor: pointer;
   text-decoration: none;
@@ -3537,6 +3672,19 @@ body.is-phone .taskchute-modal .modal-button-container {
   color: var(--text-normal);
 }
 
+/* Flat until the pointer is on it. Obsidian's `button:not(.clickable-icon)`
+   (0,1,1) fills every button with `--interactive-normal` and adds
+   `--input-shadow` (none in the default theme, a drop shadow in others),
+   which the single-class `background: none` above cannot take back, so every
+   running row's 💬 sat raised before anything was hovered. Restated deeper
+   (0,4,0); the hover rules above then fill the button again, and the open
+   popover's outline and the keyboard focus ring (a box-shadow on
+   `button:focus-visible`) are left alone. */
+.taskchute-view-root .task-item .comment-button:not(:hover, :focus-visible, .is-open) {
+  background: transparent;
+  box-shadow: none;
+}
+
 /* コメントボタンの無効化スタイル - スペースは維持して非表示 */
 .comment-button.disabled {
   visibility: hidden;
@@ -3563,6 +3711,22 @@ body.is-phone .taskchute-modal .modal-button-container {
 .comment-button.no-comment {
   opacity: 0.6;
   visibility: visible;
+}
+
+/* With a mouse, an empty 💬 -- a done task's, or a running task's before its
+   first comment -- waits for the pointer on its row, like the rest of the
+   row's controls: always shown, it reads the same as one with comments
+   (LEV-366). The space stays, so the row does not shift. A touch screen has no
+   hover to fade it in from: see the `hover: none` block below. */
+@media (hover: hover) {
+  .comment-button.no-comment {
+    opacity: 0;
+  }
+
+  .task-item:hover .comment-button.no-comment,
+  .comment-button.no-comment:focus-visible {
+    opacity: 0.6;
+  }
 }
 
 /* プロジェクト表示コンポーネント全体 */
@@ -3593,6 +3757,10 @@ body.is-phone .taskchute-modal .modal-button-container {
   color: var(--text-normal);
   font-size: 13px;
   max-width: 100%;
+  /* Without this the button cannot shrink below its text, so a long project
+     name fills the whole box and pushes the link icon out of it, under the
+     start time beside it (LEV-414). The name ellipsises instead. */
+  min-width: 0;
 }
 
 .taskchute-project-button:hover {
@@ -3621,6 +3789,8 @@ body.is-phone .taskchute-modal .modal-button-container {
 
 /* External Linkアイコン */
 .taskchute-external-link {
+  /* Always whole and inside the project box: the name gives way, not this. */
+  flex: 0 0 auto;
   font-size: 14px;
   cursor: pointer;
   padding: 2px 4px;
@@ -4617,7 +4787,9 @@ body.is-phone .taskchute-modal .modal-button-container {
 .routine-form__monthly.is-hidden,
 .routine-form__monthly-date.is-hidden,
 .routine-monthly-date-group.is-hidden,
-.routine-monthly-group__heading.is-hidden {
+.routine-monthly-group__heading.is-hidden,
+.routine-weekly-group.is-hidden,
+.routine-monthly-group.is-hidden {
   display: none;
 }
 
@@ -4806,8 +4978,8 @@ body.is-phone .taskchute-modal .modal-button-container {
   background: var(--background-primary);
 }
 
-/* One grid for the whole table, not one per row: the rows are display: contents
-   so every row shares the same column tracks. Per-row grids drift apart as soon
+/* One grid for the whole table, not one per row: the body and the rows are
+   subgrids spanning every column, so every row shares the same column tracks. Per-row grids drift apart as soon
    as a cell's content changes width.
 
    Every track except the title is floored at max-content, so a bigger font or a
@@ -4837,9 +5009,13 @@ body.is-phone .taskchute-modal .modal-button-container {
   align-content: start;
 }
 
+/* Subgrid rather than `display: contents`, which Obsidian's plugin review
+   flags as only partly supported. */
 .routine-table__body,
 .routine-table__row {
-  display: contents;
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
 }
 
 /* The separator lives on the cells, so the spacing between the columns has to
@@ -4867,12 +5043,15 @@ body.is-phone .taskchute-modal .modal-button-container {
   border-bottom: none;
 }
 
-/* The row itself cannot be sticky while it is display: contents, so each header
-   cell sticks on its own. */
-.routine-table__row--head > .routine-table__cell {
+/* The header row sticks as a whole. Its cells cannot stick on their own: a
+   sticky box stays inside its containing block, which is now the row. */
+.routine-table__row--head {
   position: sticky;
   top: 0;
   z-index: var(--tc-z-sticky);
+}
+
+.routine-table__row--head > .routine-table__cell {
   background: var(--background-primary);
   font-weight: 600;
   font-size: 0.88em;
@@ -5024,10 +5203,12 @@ body.is-phone .taskchute-modal .modal-button-container {
 }
 
 .project-board-modal__header h2,
-.project-board-view__header h2 {
+.project-board-view__header h2,
+.goal-tree-view__title {
   margin: 0;
   font-size: 20px;
   font-weight: 600;
+  line-height: 1.2;
 }
 
 .project-board-modal__body,
@@ -5153,6 +5334,9 @@ body.is-phone .taskchute-modal .modal-button-container {
 }
 
 .project-board-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   width: 100%;
   text-align: left;
   border: 1px solid var(--background-modifier-border);
@@ -5165,6 +5349,15 @@ body.is-phone .taskchute-modal .modal-button-container {
   transition:
     transform 0.12s ease,
     box-shadow 0.12s ease;
+}
+
+/* A <button>: core's `button:not(.clickable-icon)` (and `.is-mobile button…`,
+   (0,2,1)) gives it a fixed height and no wrapping, so a long name ran out of
+   the card. One class deeper, and later, so the card grows with its name. */
+.project-board-column__cards button.project-board-card {
+  height: auto;
+  min-width: 0;
+  white-space: normal;
 }
 
 .project-board-card:hover {
@@ -5876,6 +6069,27 @@ body.is-phone .taskchute-modal .modal-button-container {
   opacity: 0.6;
 }
 
+/* A touch screen has no hover to reveal the grip, so nobody would find it:
+   keep it showing there (LEV-345), and big enough for a finger. */
+@media (hover: none) {
+  .recipe-step-row .recipe-list-drag-handle,
+  .recipe-step-row .recipe-step-drag-handle,
+  .recipe-run-step .recipe-step-drag-handle {
+    opacity: 0.6;
+  }
+}
+
+.is-mobile .recipe-step-row .recipe-list-drag-handle,
+.is-mobile .recipe-step-row .recipe-step-drag-handle,
+.is-mobile .recipe-run-step .recipe-step-drag-handle {
+  opacity: 0.6;
+}
+
+.is-mobile .recipe-editor-fields .recipe-list-drag-handle {
+  width: 28px;
+  height: 36px;
+}
+
 .recipe-step-drag-handle-icon {
   fill: currentColor;
   opacity: 0.7;
@@ -6112,9 +6326,34 @@ body.is-phone .taskchute-modal .modal-button-container {
   padding-right: 0;
 }
 
-.recipe-add-step-button {
-  align-self: center;
-  margin-top: 15px;
+/* "+ Add step" spans the input column of the rows above it -- past the grip
+   (18px) and the gap, short of the remove button (34px) and the gap -- so it
+   reads as one more row rather than a stray button (LEV-345). */
+.recipe-editor-fields .recipe-add-step-button {
+  display: flex;
+  justify-content: flex-start;
+  box-sizing: border-box;
+  width: calc(100% - 18px - 8px - 34px - 8px);
+  height: var(--input-height);
+  margin-top: 8px;
+  margin-left: calc(18px + 8px);
+  padding-inline: var(--size-4-3);
+}
+
+.is-mobile .recipe-editor-fields .recipe-add-step-button {
+  width: calc(100% - 28px - 8px - 34px - 8px);
+  margin-left: calc(28px + 8px);
+}
+
+/* "Remove recipe" in the edit dialog opened from a task's ⚙ (LEV-345): on the
+   left of the desktop row (core's mod-secondary), and below Cancel on a phone,
+   where core's reversed column already puts Cancel at order -1. */
+.modal .modal-button-container button.recipe-unassign-button {
+  color: var(--text-error);
+}
+
+.is-mobile .modal-button-container .recipe-unassign-button {
+  order: -2;
 }
 
 .recipe-usage-details {
@@ -6539,6 +6778,13 @@ body.is-phone .taskchute-modal .backup-confirm-buttons {
     opacity: 1;
   }
 
+  /* On a phone the empty 💬 goes unseen, as with a mouse, but stays where it
+     is: a tap there still opens the comment (LEV-366). A tablet keeps it shown. */
+  body.is-phone .comment-button.no-comment:not(:active),
+  body.is-phone .task-item:hover .comment-button.no-comment:not(:active) {
+    opacity: 0;
+  }
+
   /* Idle/running state (disabled): gone, not merely invisible. A pointer
      device keeps the space so the button can fade in under the cursor without
      shifting the row; a touch device has no hover to fade in from, so the
@@ -6950,11 +7196,13 @@ body.is-phone .taskchute-modal .backup-confirm-buttons {
   /* Drag-resized height, as a share of the view. Overridden inline by the
      pane controller once the user sizes the pane (see --sized below); the
      value here is only the fallback that keeps the variable resolvable. */
-  --tc-ai-pane-height: 40%;
+  --tc-ai-pane-height: 50%;
 
   display: none;
-  width: 100%;
-  max-height: 40%;
+  /* Inside the view's side padding, like the task list above it: the pane's
+     left and right edges line up with the task list's frame, collapsed and
+     full screen (⤢) alike. */
+  max-height: 50%;
   min-height: 0;
   flex-shrink: 0;
   flex-direction: column;
@@ -7039,27 +7287,65 @@ body.is-phone .taskchute-modal .backup-confirm-buttons {
   --tc-code-text-dim: #6b7280;
   --tc-code-text: #d1d5db;
   --tc-code-text-strong: #e5e7eb;
+  /* The tab row's height, and the room kept at its two ends for the pane's
+     own controls lying over them: ▾ at the start (with the sidebar toggle
+     after it while the sidebar is hidden), ⤢ at the end. */
+  --tc-ai-bar-height: 25px;
+  --tc-ai-bar-start: 28px;
+  --tc-ai-bar-start-wide: 54px;
+  --tc-ai-bar-end: 28px;
 
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 0;
   background: var(--background-primary);
+  /* The task list's frame: the same width, line and corners, so the two read
+     as a pair of cards, one above the other. The corners clip what lies
+     under them (the tab row's fill), and nothing in the pane is meant to
+     reach past it. */
   border: 1px solid var(--background-modifier-border);
-  border-radius: 6px 6px 0 0;
-  box-shadow: 0 -2px 8px rgba(0, 0, 0, 0.15);
+  border-radius: var(--tc-radius-sm);
+  overflow: hidden;
 }
 
 .ai-run-pane.is-hidden {
   display: none;
 }
 
+/* Not a row of its own: the pane's controls lie over the two ends of the tab
+   row (no title -- the terminal tabs say what the pane is), so the terminal
+   gets that row back (must stay in sync with TERMINAL_VERTICAL_INSET_PX).
+   Only the buttons take the pointer; the tabs between them stay clickable. */
 .ai-run-pane__header {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 8px;
-  border-bottom: 1px solid var(--background-modifier-border);
-  flex-shrink: 0;
+  gap: 2px;
+  height: var(--tc-ai-bar-height);
+  padding: 0 2px;
+  pointer-events: none;
+}
+
+.ai-run-pane__header > * {
+  pointer-events: auto;
+}
+
+/* The pane's name, for screen readers only. Hidden with opacity rather than
+   `clip-path`, which Obsidian's plugin review flags as only partly supported;
+   screen readers still read a transparent element. */
+.ai-run-pane__title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  white-space: nowrap;
 }
 
 .ai-run-pane__collapse {
@@ -7077,13 +7363,6 @@ body.is-phone .taskchute-modal .backup-confirm-buttons {
   color: var(--text-normal);
 }
 
-.ai-run-pane__title {
-  font-weight: 600;
-  font-size: var(--font-ui-small);
-  color: var(--text-normal);
-  flex-shrink: 0;
-}
-
 .ai-run-pane__header-actions {
   display: flex;
   align-items: center;
@@ -7098,34 +7377,163 @@ body.is-phone .taskchute-modal .backup-confirm-buttons {
   min-height: 0;
 }
 
-.ai-run-pane.is-collapsed .ai-run-pane__layout {
+/* Collapsed to the tab row alone (with the sidebar's toolbar beside it, so
+   the panels keep their width): the tabs still say what is there, and
+   pressing anything on that row opens the pane again. The bodies are taken
+   out of the layout (not squeezed to no height), so a terminal's fit never
+   proposes a one-row grid to its PTY. */
+.ai-run-pane.is-collapsed .ai-run-pane__sidebar-runs,
+.ai-run-pane.is-collapsed .ai-run-pane__sidebar-files-view,
+.ai-run-pane.is-collapsed .ai-run-pane__sidebar-history-view,
+.ai-run-pane.is-collapsed .ai-run-pane__bodies,
+.ai-run-pane.is-collapsed .ai-run-pane__file-editor-body,
+.ai-run-pane.is-collapsed .ai-run-pane__composer {
   display: none;
 }
 
 .ai-run-pane__sidebar {
   display: flex;
   flex-direction: column;
-  width: 180px;
+  /* --tc-ai-sidebar-width is the user's dragged width (AiSidebarResizer). */
+  width: var(--tc-ai-sidebar-width, 180px);
   flex-shrink: 0;
+  /* Its toolbar sheds buttons as the sidebar narrows (see below). */
+  container-type: inline-size;
+  container-name: tc-ai-sidebar;
   min-height: 0;
   overflow: hidden;
   border-right: 1px solid var(--background-modifier-border);
 }
 
-.ai-run-pane.is-sidebar-collapsed .ai-run-pane__sidebar {
-  width: 24px;
+/* A dragged width keeps to half the row when the window narrows later. */
+.ai-run-pane.is-sidebar-sized .ai-run-pane__sidebar {
+  max-width: min(480px, 50%);
 }
 
+/* Hidden, not a rail: its toggle lives on the tab row, so the terminal takes
+   the whole width. */
+.ai-run-pane.is-sidebar-collapsed .ai-run-pane__sidebar {
+  display: none;
+}
+
+/* Splitter on the sidebar's right edge. A zero-width item of the row, so it
+   takes no room; its 7px hit area straddles the edge, and a tinted line
+   shows on hover, focus and drag, as on the height splitter. */
+.ai-run-pane__sidebar-resizer {
+  position: relative;
+  z-index: 3;
+  flex: none;
+  width: 0;
+  outline: none;
+}
+
+.ai-run-pane__sidebar-resizer::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  width: 7px;
+  cursor: col-resize;
+}
+
+.ai-run-pane__sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -2px;
+  width: 3px;
+  background: transparent;
+  pointer-events: none;
+  transition: background 120ms ease;
+}
+
+.ai-run-pane__sidebar-resizer:hover::after,
+.ai-run-pane__sidebar-resizer:focus-visible::after {
+  background: color-mix(in srgb, var(--interactive-accent) 45%, transparent);
+}
+
+.ai-run-pane__sidebar-resizer.is-dragging::after {
+  background: color-mix(in srgb, var(--interactive-accent) 70%, transparent);
+}
+
+/* Closed, the same handle lies at the panels' left edge, where dragging it
+   right opens the sidebar again. It starts below the tab row, so ▾ and the
+   toggle lying over the row's start keep the pointer. */
+.ai-run-pane.is-sidebar-collapsed .ai-run-pane__sidebar-resizer::before {
+  top: var(--tc-ai-bar-height);
+  left: 0;
+}
+
+.ai-run-pane.is-sidebar-collapsed .ai-run-pane__sidebar-resizer::after {
+  top: var(--tc-ai-bar-height);
+  left: 0;
+}
+
+/* Nothing to resize while the pane is collapsed to its tab row. */
+.ai-run-pane.is-collapsed .ai-run-pane__sidebar-resizer {
+  visibility: hidden;
+}
+
+/* A narrow sidebar sheds its toolbar's view buttons before its toggle, the
+   last item, so the toggle stays reachable as long as it fits. The toolbar
+   is ▾'s room (--tc-ai-bar-start, 28px) + 24px buttons with 2px gaps + 4px
+   end padding: three buttons need 108px, two 82px, the toggle alone 56px.
+   Narrower than that, the sidebar closes by dragging past the snap point. */
+@container tc-ai-sidebar (max-width: 107.98px) {
+  .ai-run-pane .ai-run-pane__sidebar-toolbar > button.ai-run-pane__sidebar-history {
+    display: none;
+  }
+}
+
+@container tc-ai-sidebar (max-width: 81.98px) {
+  .ai-run-pane .ai-run-pane__sidebar-toolbar > button.ai-run-pane__sidebar-files {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ai-run-pane__sidebar-resizer::after {
+    transition: none;
+  }
+}
+
+/* Level with the tab row beside it, with room at its start for ▾. */
 .ai-run-pane__sidebar-toolbar {
   display: flex;
   align-items: center;
-  min-height: 26px;
+  gap: 2px;
+  box-sizing: border-box;
+  min-height: var(--tc-ai-bar-height);
+  padding: 0 4px 0 var(--tc-ai-bar-start);
   flex-shrink: 0;
   border-bottom: 1px solid var(--background-modifier-border);
 }
 
+/* The sidebar's toggle on the sidebar's edge: past the files and history
+   buttons, against the line that parts the sidebar from the tabs. Deep
+   enough to win over the icon buttons' own `margin: 0` (0,2,1). */
+.ai-run-pane .ai-run-pane__sidebar-toolbar > button.ai-run-pane__sidebar-toggle {
+  margin-left: auto;
+}
+
+/* The tab row's two ends, under the pane's controls: the start of the first
+   panel's row when the sidebar is not beside it (▾ and, the sidebar gone,
+   its toggle), and the end of the row at the far right -- the open file's,
+   or else the last panel shown. */
+.ai-run-pane.is-sidebar-collapsed .ai-run-pane__panel:first-child > .ai-run-pane__tabstrip {
+  padding-left: var(--tc-ai-bar-start-wide);
+}
+
+.ai-run-pane:not(.has-file-panel) .ai-run-pane__panel:nth-last-child(1 of :not([hidden])) > .ai-run-pane__tabstrip,
+.ai-run-pane.has-file-panel .ai-run-pane__file-panel-header {
+  padding-right: var(--tc-ai-bar-end);
+}
+
 .ai-run-pane__sidebar-toggle,
-.ai-run-pane__sidebar-files {
+.ai-run-pane__sidebar-files,
+.ai-run-pane__sidebar-history {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -7141,26 +7549,26 @@ body.is-phone .taskchute-modal .backup-confirm-buttons {
 
 .ai-run-pane__sidebar-toggle:hover,
 .ai-run-pane__sidebar-files:hover,
-.ai-run-pane__sidebar-files[aria-pressed="true"] {
+.ai-run-pane__sidebar-files[aria-pressed="true"],
+.ai-run-pane__sidebar-history:hover,
+.ai-run-pane__sidebar-history[aria-pressed="true"] {
   color: var(--text-normal);
-}
-
-.ai-run-pane.is-sidebar-collapsed .ai-run-pane__sidebar-files,
-.ai-run-pane.is-sidebar-collapsed .ai-run-pane__sidebar-runs,
-.ai-run-pane.is-sidebar-collapsed .ai-run-pane__sidebar-files-view {
-  display: none;
 }
 
 .ai-run-pane__sidebar-runs {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  /* However narrow the sidebar is dragged, its views clip sideways (names
+     ellipsize) instead of growing a horizontal scrollbar. */
+  overflow-x: hidden;
 }
 
 .ai-run-pane__sidebar-files-view {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 2px 0;
   font-size: var(--font-ui-smaller);
 }
@@ -7217,8 +7625,119 @@ body.is-phone .taskchute-modal .backup-confirm-buttons {
 }
 
 .ai-run-pane__sidebar-runs.is-hidden,
-.ai-run-pane__sidebar-files-view.is-hidden {
+.ai-run-pane__sidebar-files-view.is-hidden,
+.ai-run-pane__sidebar-history-view.is-hidden {
   display: none;
+}
+
+/* Session history (LEV-320): past agent sessions of the vault's folder. */
+.ai-run-pane__sidebar-history-view {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  font-size: var(--font-ui-smaller);
+}
+
+/* Wider than the runs list, for the titles -- until the user drags a width
+   of their own, which every view of the sidebar then shares. */
+.ai-run-pane.is-history-mode:not(.is-sidebar-collapsed):not(.is-sidebar-sized) .ai-run-pane__sidebar {
+  width: min(280px, 50%);
+}
+
+/* Nothing running: the terminal's side stays an empty terminal, so the pane
+   keeps its shape when a session is resumed into it. */
+.ai-run-pane.is-without-runs:not(.has-file-panel) .ai-run-pane__panels {
+  background: var(--tc-code-surface);
+}
+
+.ai-run-pane.is-without-runs:not(.has-file-panel) .ai-run-pane__composer {
+  display: none;
+}
+
+.ai-session-history__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  flex-shrink: 0;
+}
+
+.ai-session-history__search {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  font-size: var(--font-ui-smaller);
+}
+
+.ai-session-history__refresh,
+.ai-session-history__archived,
+.ai-session-history__resume,
+.ai-session-history__archive {
+  flex: none;
+  padding: 2px;
+}
+
+
+.ai-session-history__list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.ai-session-history__row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.ai-session-history__row:hover {
+  background: var(--background-modifier-hover);
+}
+
+.ai-session-history__head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ai-session-history__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-normal);
+  font-weight: var(--font-semibold);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-session-history__actions {
+  display: flex;
+  flex: none;
+  gap: 2px;
+}
+
+.ai-session-history__snippet {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-muted);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.ai-session-history__meta {
+  display: flex;
+  gap: 8px;
+  color: var(--text-faint);
+}
+
+.ai-session-history__message {
+  padding: 8px;
+  color: var(--text-faint);
 }
 
 .ai-run-pane__run {
@@ -7345,6 +7864,14 @@ body.is-phone .taskchute-modal .backup-confirm-buttons {
   font-family: var(--font-monospace);
 }
 
+/* Collapsed, the pane's frame closes the row: the rows' own bottom lines
+   would sit on it as a second line. Transparent rather than removed, so the
+   row keeps its height (the tab row's background fills the line's place). */
+.ai-run-pane.is-collapsed .ai-run-pane__sidebar-toolbar,
+.ai-run-pane.is-collapsed .ai-run-pane__work-tabbar {
+  border-bottom-color: transparent;
+}
+
 .ai-run-pane__file-tabs {
   display: flex;
   align-items: center;
@@ -7413,9 +7940,17 @@ body.is-phone .taskchute-modal .backup-confirm-buttons {
   line-height: 16px;
 }
 
-.ai-run-pane__file-tab-title,
-.ai-run-pane__tab-label {
+.ai-run-pane__file-tab-title {
   max-width: 100px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A run's tab carries its task's name (or what runs in the shell), so it gets
+   room for one; the full name is in the tooltip. */
+.ai-run-pane__tab-label {
+  max-width: 200px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -7658,23 +8193,90 @@ body.is-phone .taskchute-modal .backup-confirm-buttons {
   height: 14px;
 }
 
-.ai-run-pane button.ai-run-pane__expand {
+/* Icon-only buttons of the pane's chrome: a bare square, no frame, a faint
+   ground on hover and while switched on (as in an editor's panel toolbar). */
+.ai-run-pane button.ai-run-pane__collapse,
+.ai-run-pane button.ai-run-pane__expand,
+.ai-run-pane button.ai-run-pane__sidebar-toggle,
+.ai-run-pane button.ai-run-pane__sidebar-files,
+.ai-run-pane button.ai-run-pane__sidebar-history,
+.ai-run-pane button.ai-session-history__refresh,
+.ai-run-pane button.ai-session-history__archived,
+.ai-run-pane button.ai-session-history__resume,
+.ai-run-pane button.ai-session-history__archive {
   appearance: none;
-  height: auto;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
   min-height: 0;
   margin: 0;
-  padding: 2px 4px;
+  padding: 0;
   border: none;
-  border-radius: 0;
+  border-radius: 4px;
   background-color: transparent;
   box-shadow: none;
+  color: var(--text-muted);
+  cursor: pointer;
 }
 
-.ai-run-pane button.ai-run-pane__expand:hover,
-.ai-run-pane button.ai-run-pane__expand:focus-visible {
+.ai-run-pane button.ai-run-pane__collapse svg,
+.ai-run-pane button.ai-run-pane__expand svg,
+.ai-run-pane button.ai-run-pane__sidebar-toggle svg,
+.ai-run-pane button.ai-run-pane__sidebar-files svg,
+.ai-run-pane button.ai-run-pane__sidebar-history svg,
+.ai-run-pane button.ai-session-history__refresh svg,
+.ai-run-pane button.ai-session-history__archived svg,
+.ai-run-pane button.ai-session-history__resume svg,
+.ai-run-pane button.ai-session-history__archive svg {
+  width: 16px;
+  height: 16px;
+}
+
+.ai-run-pane button.ai-run-pane__collapse:hover:not(:disabled),
+.ai-run-pane button.ai-run-pane__collapse:focus-visible,
+.ai-run-pane button.ai-run-pane__expand:hover:not(:disabled),
+.ai-run-pane button.ai-run-pane__expand:focus-visible,
+.ai-run-pane button.ai-run-pane__sidebar-toggle:hover:not(:disabled),
+.ai-run-pane button.ai-run-pane__sidebar-toggle:focus-visible,
+.ai-run-pane button.ai-run-pane__sidebar-files:hover:not(:disabled),
+.ai-run-pane button.ai-run-pane__sidebar-files:focus-visible,
+.ai-run-pane button.ai-run-pane__sidebar-history:hover:not(:disabled),
+.ai-run-pane button.ai-run-pane__sidebar-history:focus-visible,
+.ai-run-pane button.ai-session-history__refresh:hover:not(:disabled),
+.ai-run-pane button.ai-session-history__refresh:focus-visible,
+.ai-run-pane button.ai-session-history__archived:hover:not(:disabled),
+.ai-run-pane button.ai-session-history__archived:focus-visible,
+.ai-run-pane button.ai-session-history__resume:hover:not(:disabled),
+.ai-run-pane button.ai-session-history__resume:focus-visible,
+.ai-run-pane button.ai-session-history__archive:hover:not(:disabled),
+.ai-run-pane button.ai-session-history__archive:focus-visible {
   border: none;
-  background-color: transparent;
+  background-color: var(--background-modifier-hover);
   box-shadow: none;
+  color: var(--text-normal);
+}
+
+.ai-run-pane button.ai-run-pane__sidebar-files[aria-pressed="true"],
+.ai-run-pane button.ai-run-pane__sidebar-history[aria-pressed="true"],
+.ai-run-pane button.ai-session-history__archived[aria-pressed="true"] {
+  background-color: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.ai-run-pane button.ai-run-pane__collapse:disabled,
+.ai-run-pane button.ai-run-pane__expand:disabled,
+.ai-run-pane button.ai-run-pane__sidebar-toggle:disabled,
+.ai-run-pane button.ai-run-pane__sidebar-files:disabled,
+.ai-run-pane button.ai-run-pane__sidebar-history:disabled,
+.ai-run-pane button.ai-session-history__refresh:disabled,
+.ai-run-pane button.ai-session-history__archived:disabled,
+.ai-run-pane button.ai-session-history__resume:disabled,
+.ai-run-pane button.ai-session-history__archive:disabled {
+  cursor: default;
+  opacity: 0.4;
 }
 
 .ai-run-pane button.ai-run-pane__split:hover,
@@ -7868,12 +8470,12 @@ body.is-phone .taskchute-modal .backup-confirm-buttons {
 
 /* ===== AI Task terminal mode ===== */
 
-/* While a terminal run is selected and expanded, the drawer takes a fixed
-   share of the view so the embedded terminal has a real, usable height
-   (must stay in sync with the pane controller's height ratio). */
+/* While a terminal run is selected and expanded, the drawer takes half of
+   the view so the embedded terminal has a real, usable height (must stay in
+   sync with the pane controller's height ratio). */
 .ai-pane-container--terminal {
-  height: 40%;
-  flex-basis: 40%;
+  height: 50%;
+  flex-basis: 50%;
 }
 
 .ai-pane-container--terminal .ai-run-pane {
@@ -7911,16 +8513,90 @@ body.is-phone .taskchute-modal .backup-confirm-buttons {
   min-height: 0;
 }
 
+/* Full screen (⤢) is the whole TaskChute view: the date row and the day's
+   comments step aside. */
+.taskchute-view-root--ai-pane-expanded .top-bar-container,
+.taskchute-view-root--ai-pane-expanded .taskchute-day-comments,
+.taskchute-view-root--ai-pane-expanded .taskchute-day-comments-resizer {
+  display: none;
+}
+
+/* The task list is squeezed to nothing; its top margin must not push the
+   pane down by a few pixels either. It follows the day's comments, whose
+   rule sets that margin (see "Comments while working"), so match as much. */
+.taskchute-view-root--ai-pane-expanded .main-container .taskchute-day-comments-resizer + .task-list-container {
+  margin-top: 0;
+}
+
+/* Squeezed to nothing, it must not scroll either. Otherwise it keeps a
+   scrollbar for the list it clips, and where scrollbars take room (Linux,
+   Windows) the list inside is 12px narrower than the pane's frame. Nothing
+   on screen changes either way: at zero height the box clips both the list
+   and its scrollbar (checked pixel for pixel, LEV-399). Only measurements of
+   the hidden list, such as the e2e frame check, see the difference. */
+.taskchute-view-root--ai-pane-expanded .task-list-container {
+  overflow-y: hidden;
+}
+
 /* Terminal body: xterm renders its own scrollback and padding, so the body
-   itself must not scroll or pad. */
+   itself must not scroll or pad. Its own stacking context keeps xterm's
+   layer z-indexes (up to 11) inside the terminal, under the sidebar's
+   splitter where the two meet. */
 .ai-run-pane__body--terminal {
   background: var(--tc-code-surface);
   padding: 0;
   overflow: hidden;
+  isolation: isolate;
 }
 
 .ai-run-pane__body--terminal.is-active {
   display: flex;
+  /* xterm's host above, the run's notice banner (when any) below it. */
+  flex-direction: column;
+}
+
+.ai-run-pane__terminal-host {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Terminal-machinery notices (LEV-377): a row of their own below xterm, so
+   the terminal refits above them instead of losing rows underneath. */
+.ai-run-pane__terminal-notice {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin: 0 8px 8px;
+  padding: 4px 4px 4px 10px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-smaller);
+}
+
+.ai-run-pane__terminal-notice-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.ai-run-pane__terminal-notice-action {
+  flex: none;
+}
+
+.ai-run-pane__terminal-notice[data-kind="start-failed"],
+.ai-run-pane__terminal-notice[data-kind="interrupted"] {
+  border-color: var(--text-error);
+}
+
+.ai-run-pane__terminal-notice[data-kind="connection-lost"],
+.ai-run-pane__terminal-notice[data-kind="input-dropped"] {
+  border-color: var(--text-warning);
 }
 
 .ai-run-pane__body--terminal .xterm {
@@ -8512,3 +9188,1594 @@ body.is-phone .taskchute-modal .backup-confirm-buttons {
 	box-shadow: var(--vscode-scrollbar-shadow, #000) 6px 0 6px -6px inset;
 }
 /* === end vendored @xterm/xterm css === */
+
+/* ===========================================
+   Comments while working (issue 181)
+   The day's comments sit behind a button at the bottom right of the task
+   list (LEV-346), opening a window there (a drawer on a phone); a running
+   task's comments open in a popover under its row's 💬 that is laid out
+   like that window (a panel under the row on a narrow view).
+   =========================================== */
+
+/* The task list's frame. The list scrolls inside it; the frame does not, so
+   the button and the window floating over the list stay put. */
+.taskchute-list-area {
+  position: relative;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* Room under the last row, so the button never covers it. */
+.taskchute-list-area.has-day-comments-button .task-list {
+  padding-bottom: max(76px, var(--taskchute-mobile-bottom-obstruction, 0px));
+}
+
+/* --- the button --- */
+.taskchute-view-root .taskchute-day-comments-button {
+  position: absolute;
+  right: 16px;
+  bottom: 11px;
+  z-index: 20;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  box-shadow: var(--shadow-l);
+  cursor: var(--cursor);
+  transition: background-color var(--tc-transition), transform var(--tc-transition);
+}
+
+.taskchute-view-root .taskchute-day-comments-button[hidden] {
+  display: none;
+}
+
+.taskchute-view-root .taskchute-day-comments-button:hover {
+  background: var(--interactive-accent-hover);
+}
+
+.taskchute-view-root .taskchute-day-comments-button:active {
+  transform: scale(0.94);
+}
+
+.taskchute-view-root .taskchute-day-comments-button:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 3px;
+}
+
+.taskchute-day-comments-button__icon {
+  display: flex;
+  --icon-size: 22px;
+  --icon-stroke: 2px;
+}
+
+.is-phone .taskchute-view-root .taskchute-day-comments-button {
+  width: 54px;
+  height: 54px;
+}
+
+/* --- the window --- */
+.taskchute-day-comments-window {
+  position: absolute;
+  right: 16px;
+  bottom: 71px;
+  z-index: 25;
+  width: min(360px, calc(100% - 32px));
+  max-height: min(560px, calc(100% - 96px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--modal-background, var(--background-primary));
+  border: var(--modal-border-width, 1px) solid var(--modal-border-color, var(--background-modifier-border));
+  border-radius: var(--radius-l);
+  box-shadow: var(--shadow-l);
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  transform-origin: calc(100% - 24px) calc(100% + 40px);
+  animation: tc-day-comments-pop 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes tc-day-comments-pop {
+  from { opacity: 0; transform: translateY(10px) scale(0.96); }
+}
+
+.is-tablet .taskchute-day-comments-window {
+  width: min(400px, calc(100% - 32px));
+}
+
+.taskchute-day-comments-window__head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 8px 8px 16px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.taskchute-day-comments-window__title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.taskchute-day-comments-window__title-text {
+  overflow: hidden;
+  font-size: var(--font-ui-medium);
+  font-weight: var(--font-semibold);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.taskchute-day-comments-window__count {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.taskchute-day-comments-window__body {
+  flex: 1;
+  min-height: 120px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 16px 8px;
+}
+
+.taskchute-day-comments-window__composer {
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.taskchute-day-comments-window__input {
+  display: grid;
+  gap: 6px;
+}
+
+.taskchute-day-comments-window__input .taskchute-comment-composer {
+  align-items: flex-end;
+}
+
+.taskchute-day-comments-window__input .taskchute-comment-input {
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+/* A past or future day: read back, not written to. */
+.taskchute-day-comments-window__only-today {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  text-align: center;
+}
+
+/* --- phones: a drawer over the whole view --- */
+.taskchute-view-root.has-day-comments-drawer {
+  position: relative;
+}
+
+.taskchute-day-comments-window.is-drawer {
+  inset: 0;
+  width: auto;
+  max-height: none;
+  z-index: var(--layer-modal);
+  border: 0;
+  border-radius: 0;
+  font-size: var(--font-ui-medium);
+  transform: translateY(var(--tc-drawer-offset, 0px));
+  animation: tc-day-comments-up 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.taskchute-day-comments-window.is-drawer:not(.is-dragging) {
+  transition: transform 0.2s ease;
+}
+
+@keyframes tc-day-comments-up {
+  from { transform: translateY(100%); }
+}
+
+.taskchute-day-comments-window.is-drawer .taskchute-day-comments-window__head {
+  flex-wrap: wrap;
+  padding-top: 0;
+  touch-action: none;
+}
+
+.taskchute-day-comments-window__handle {
+  flex-basis: 100%;
+  display: flex;
+  justify-content: center;
+  padding: 8px 0 4px;
+  cursor: grab;
+}
+
+.taskchute-day-comments-window__handle::before {
+  content: '';
+  width: 38px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--background-modifier-border-hover);
+}
+
+.taskchute-day-comments-window.is-drawer .taskchute-day-comments-window__title-text {
+  font-size: var(--font-ui-large);
+}
+
+.taskchute-day-comments-window.is-drawer .taskchute-comment-list > li {
+  padding: 6px;
+  font-size: var(--font-ui-medium);
+}
+
+.taskchute-day-comments-window.is-drawer .taskchute-comment-input {
+  min-height: 40px;
+  font-size: 16px;
+}
+
+/* --- a running task's comments: a popover under its row's 💬 --- */
+
+/* Placed right after the row with no height of its own, so opening the
+   popover moves no row; the popover scrolls with the list like the row. */
+.taskchute-task-comments-anchor {
+  position: relative;
+  z-index: 15;
+  flex: none;
+  height: 0;
+}
+
+/* Dressed like the day's window, whose parts it shares inside, but hung
+   under the 💬. Its right edge and point follow the 💬 (set from the script
+   once it is laid out); the defaults are where the 💬 sits on a desktop row. */
+.taskchute-task-comments-popover {
+  position: absolute;
+  top: 8px;
+  right: var(--tc-comments-popover-right, 88px);
+  width: min(360px, calc(100% - 32px));
+  display: flex;
+  flex-direction: column;
+  background: var(--modal-background, var(--background-primary));
+  border: var(--modal-border-width, 1px) solid var(--modal-border-color, var(--background-modifier-border));
+  border-radius: var(--radius-l);
+  box-shadow: var(--shadow-l);
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  transform-origin: calc(100% - var(--tc-comments-caret-right, 32px)) 0;
+}
+
+.taskchute-task-comments-popover.is-entering {
+  animation: tc-task-comments-pop 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes tc-task-comments-pop {
+  from { opacity: 0; transform: translateY(-6px) scale(0.97); }
+}
+
+/* The point, toward the 💬. */
+.taskchute-task-comments-popover::before {
+  content: "";
+  position: absolute;
+  top: -7px;
+  right: calc(var(--tc-comments-caret-right, 32px) - 6px);
+  width: 12px;
+  height: 12px;
+  background: var(--modal-background, var(--background-primary));
+  border-top: var(--modal-border-width, 1px) solid var(--modal-border-color, var(--background-modifier-border));
+  border-left: var(--modal-border-width, 1px) solid var(--modal-border-color, var(--background-modifier-border));
+  transform: rotate(45deg);
+}
+
+/* The list keeps one height from the moment it opens -- three one-line
+   comments -- so adding never moves the popover's edge or its input. Comments
+   run from the top, each new one under the last; from the fourth on, the
+   older ones are a scroll away and the newest is kept in view. A row is its
+   text line, or the delete button's 20px when that is taller, plus 3px above
+   and below. */
+.taskchute-task-comments-popover .taskchute-day-comments-window__body {
+  --tc-comment-row-height: calc(max(var(--font-ui-small) * 1.5, 20px) + 6px);
+
+  box-sizing: content-box;
+  flex: none;
+  height: calc(var(--tc-comment-row-height) * 3);
+  min-height: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .taskchute-day-comments-window,
+  .taskchute-day-comments-window.is-drawer,
+  .taskchute-task-comments-popover.is-entering {
+    animation: none;
+  }
+}
+
+/* --- the input: under a window's list, growing with its text --- */
+.taskchute-comment-composer {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.taskchute-comment-input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font: inherit;
+  font-size: var(--font-ui-small);
+  line-height: 1.45;
+  resize: none;
+  /* Grows with its text; set from the script as the text changes. */
+  height: var(--tc-comment-input-height, auto);
+}
+
+.taskchute-comment-input:focus {
+  border-color: var(--interactive-accent);
+  box-shadow: 0 0 0 1px var(--interactive-accent);
+  outline: none;
+}
+
+.taskchute-comment-composer__add {
+  flex: none;
+}
+
+/* Phones: the input is a tap target that opens a modal. */
+.taskchute-comment-tap {
+  /* A button that looks like the input: text from the left, not centred. */
+  display: block;
+  justify-content: flex-start;
+  overflow: hidden;
+  color: var(--text-faint);
+  text-align: left;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: text;
+}
+
+.taskchute-comment-tap.has-draft {
+  color: var(--text-normal);
+}
+
+/* --- the list --- */
+.taskchute-comment-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.taskchute-comment-list > li {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin: 0 -6px;
+  padding: 3px 6px;
+  border-radius: var(--radius-s);
+  font-size: var(--font-ui-small);
+  line-height: 1.5;
+}
+
+.taskchute-comment-list > li > time {
+  flex: none;
+  width: 36px;
+  padding-top: 1px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+}
+
+.taskchute-comment-marker {
+  flex: none;
+  width: 36px;
+  padding-top: 1px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  text-align: center;
+}
+
+.taskchute-comment-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The pencil (rewrite in place, LEV-413) and the × (delete) at the end of a
+   row show on hover or focus, and always where there is no hover. */
+.taskchute-comment-list > li:hover,
+.taskchute-comment-list > li:focus-within {
+  background: var(--background-modifier-hover);
+}
+
+.taskchute-comment-actions {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  margin: -1px -2px -1px 0;
+}
+
+.taskchute-view-root .taskchute-comment-actions .clickable-icon,
+.modal .taskchute-comment-actions .clickable-icon {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  opacity: 0;
+  --icon-size: 14px;
+}
+
+.taskchute-comment-list > li:hover .taskchute-comment-actions .clickable-icon,
+.taskchute-comment-actions .clickable-icon:focus-visible {
+  opacity: 1;
+}
+
+.taskchute-comment-delete:hover {
+  color: var(--text-error);
+}
+
+@media (hover: none) {
+  .taskchute-view-root .taskchute-comment-actions .clickable-icon,
+  .modal .taskchute-comment-actions .clickable-icon {
+    opacity: 0.7;
+  }
+}
+
+.is-mobile .taskchute-view-root .taskchute-comment-actions .clickable-icon,
+.is-mobile .modal .taskchute-comment-actions .clickable-icon {
+  opacity: 0.7;
+}
+
+/* A comment being rewritten (LEV-413): its text in an input, Save under it. */
+.taskchute-comment-list > li.is-editing {
+  background: var(--background-modifier-hover);
+}
+
+.taskchute-comment-editor {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.taskchute-comment-editor__input {
+  /* In a column, the shared input's flex: 1 would size its height, not the text. */
+  flex: none;
+  width: 100%;
+}
+
+.taskchute-comment-editor__buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.taskchute-comment-editor__buttons button {
+  height: 24px;
+  padding: 0 10px;
+  font-size: var(--font-ui-smaller);
+}
+
+/* A task's comments from while it ran, under its row (LEV-412), lined up
+   with the task name; the pencil and × show on hover as in the other lists. */
+.taskchute-row-comments {
+  padding: 0 12px 8px 56px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+/* The row and its comments read as one: the line goes under the comments. */
+.task-item.has-row-comments {
+  border-bottom-color: transparent;
+}
+
+.taskchute-row-comments__list > li {
+  color: var(--text-muted);
+}
+
+.taskchute-row-comments__list .taskchute-comment-text {
+  color: var(--text-normal);
+}
+
+@container taskchute-list (max-width: 520px) {
+  .taskchute-row-comments {
+    padding-left: 12px;
+  }
+}
+
+.taskchute-comment-toggle {
+  display: block;
+  min-width: 112px;
+  height: 24px;
+  margin: 8px auto 0;
+  padding: 0 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 12px;
+  background: var(--background-primary);
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.taskchute-comment-empty {
+  margin: 8px 0 0;
+  color: var(--text-faint);
+  font-size: var(--font-ui-smaller);
+}
+
+/* --- a narrow view: a running task's panel, under its row, told apart by its background --- */
+.taskchute-task-comments {
+  padding: 8px 12px 10px 56px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+}
+
+.taskchute-task-comments .taskchute-comment-entries {
+  margin-top: 8px;
+}
+
+@container taskchute-list (max-width: 520px) {
+  .taskchute-task-comments {
+    padding-left: 12px;
+  }
+}
+
+/* The running row's 💬 while its panel is open. */
+.comment-button--running.is-open {
+  opacity: 1;
+  background: var(--background-modifier-hover);
+  box-shadow: inset 0 0 0 1px var(--interactive-accent);
+}
+
+/* --- the completion modal: the comments written while it ran, under the ratings --- */
+/* On the modal's own background, like the rows around it. */
+.taskchute-comment-recap {
+  margin: 4px 0 14px;
+  padding: 10px 0;
+}
+
+.taskchute-comment-recap__title {
+  margin-bottom: 4px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-semibold);
+}
+
+.taskchute-comment-recap .taskchute-comment-list {
+  max-height: 160px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+/* --- phones: adding to a running task in a modal --- */
+.taskchute-comment-entry-modal__time {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+}
+
+.taskchute-comment-entry-modal__text {
+  width: 100%;
+  min-height: 140px;
+  resize: vertical;
+}
+
+
+/* LEV-338: task actions (⚡) — the editor shared by the task menu and the
+   routine settings, and the row badge. */
+.task-actions-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.routine-form .task-actions-fields {
+  margin-top: 8px;
+  padding-top: 18px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.task-actions-heading {
+  color: var(--text-normal);
+  font-size: 1.05em;
+  font-weight: 600;
+}
+
+.task-actions-empty {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.task-actions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.task-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.task-actions-type {
+  flex: 0 0 auto;
+}
+
+.task-actions-url,
+.task-actions-ai-task {
+  flex: 1 1 12em;
+  min-width: 0;
+}
+
+.task-actions-open-in {
+  flex: 0 0 auto;
+}
+
+.task-actions-row-controls {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 2px;
+}
+
+.task-actions-add {
+  align-self: flex-start;
+}
+
+.task-actions-badge,
+.task-goal-badge {
+  display: inline-flex;
+  align-items: center;
+  padding-left: 5px;
+  font-size: 13px;
+  line-height: 1;
+  cursor: help;
+}
+
+/* beta.5 feedback ④: a ⚡ or 🎯 that opens its dialog, like the 🔔. */
+.task-actions-badge.is-clickable,
+.task-goal-badge.is-clickable {
+  cursor: pointer;
+  transition: transform 0.1s ease;
+}
+
+.task-actions-badge.is-clickable:hover,
+.task-goal-badge.is-clickable:hover {
+  transform: scale(1.15);
+}
+
+.task-actions-badge.is-clickable:focus-visible,
+.task-goal-badge.is-clickable:focus-visible {
+  border-radius: 3px;
+  outline: 2px solid var(--interactive-accent);
+}
+
+.task-actions-fields input.is-invalid {
+  border-color: var(--text-error);
+  box-shadow: 0 0 0 1px var(--text-error);
+}
+
+/* LEV-419: a project card — the name, its 📜 when it has AI instructions, and "⋯". */
+.project-board-card__text {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.project-board-card__title {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.project-board-card__instructions-mark {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--interactive-accent);
+}
+
+.project-board-card__instructions-mark svg {
+  width: 14px;
+  height: 14px;
+}
+
+.project-board-card__menu {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-s);
+  color: var(--text-faint);
+  cursor: pointer;
+}
+
+.project-board-card__menu:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.project-board-card__menu svg {
+  width: 15px;
+  height: 15px;
+}
+
+.ai-task-folded__summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+}
+
+/* The summary is a flex row, which drops the browser's marker: draw one
+   like the "Advanced settings" disclosure. */
+.ai-task-folded__summary::before {
+  content: "▶";
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  font-size: 0.7em;
+}
+
+.ai-task-folded[open] > .ai-task-folded__summary::before {
+  content: "▼";
+}
+
+.ai-task-folded__summary .ai-task-folded__label {
+  margin-bottom: 0;
+}
+
+.ai-task-folded__note {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-task-folded[open] .ai-task-folded__note {
+  display: none;
+}
+
+.ai-task-folded__body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.ai-task-project-instructions-status,
+.ai-task-goal-path-status {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+/* LEV-425: the goal path, as a tree from the top goal down to the task's own. */
+.ai-task-goal-path-tree .taskchute-tree__row {
+  min-height: 26px;
+}
+
+.ai-task-goal-path-tree .is-own-goal > .taskchute-tree__row {
+  font-weight: var(--font-semibold);
+}
+
+.project-instructions-input {
+  width: 100%;
+  min-height: 9em;
+  resize: vertical;
+  font-family: var(--font-text);
+  line-height: 1.5;
+}
+
+/* LEV-421: an inherited goal is shown fainter than a task's own. */
+.task-goal-badge.is-inherited {
+  opacity: 0.55;
+}
+
+/*
+ * LEV-421: the shared tree (src/ui/components/tree/TreeView.ts), used by the
+ * goal field, the goal path and the goal tree screen. Each level sits in its
+ * parent's children box, indented to the parent's toggle; a vertical line
+ * runs down the box and every child gets an elbow ("├" / "└") into its row.
+ * The line stops at the last child. Callers tune it with the variables.
+ */
+.taskchute-tree {
+  --taskchute-tree-line: var(--background-modifier-border-hover);
+  --taskchute-tree-line-width: 2px;
+  /* The row's left padding, the toggle's size, and the gap after the line. */
+  --taskchute-tree-pad: 0px;
+  --taskchute-tree-toggle: 22px;
+  --taskchute-tree-gap: 12px;
+  /* Space left between an elbow's end and what it points at, so a line never runs into a fill. */
+  --taskchute-tree-clearance: 4px;
+  /* How far into a row an elbow may run. A tree whose whole row takes a fill
+     on hover sets 0px, so the line stops before the row. */
+  --taskchute-tree-reach: 999px;
+  --taskchute-tree-indent: calc(var(--taskchute-tree-pad) + var(--taskchute-tree-toggle) / 2);
+  /* Where a row's content starts, measured from the row's left edge. */
+  --taskchute-tree-content: calc(var(--taskchute-tree-pad) + var(--taskchute-tree-toggle) + 2px);
+  display: flex;
+  flex-direction: column;
+}
+
+/* A tree without folding (a goal path): no toggles, so a smaller indent. */
+.taskchute-tree.is-fixed {
+  --taskchute-tree-indent: calc(var(--taskchute-tree-pad) + 8px);
+  --taskchute-tree-content: calc(var(--taskchute-tree-pad) + 2px);
+}
+
+.taskchute-tree.is-fixed .taskchute-tree__row {
+  padding-left: calc(var(--taskchute-tree-pad) + 2px);
+}
+
+.taskchute-tree__row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: 2px;
+  padding-left: var(--taskchute-tree-pad);
+}
+
+.taskchute-tree__toggle,
+.taskchute-tree__spacer {
+  --taskchute-icon-size: 16px;
+  display: inline-flex;
+  flex: 0 0 var(--taskchute-tree-toggle);
+  align-items: center;
+  justify-content: center;
+  width: var(--taskchute-tree-toggle);
+  height: var(--taskchute-tree-toggle);
+  padding: 0;
+  color: var(--text-muted);
+}
+
+.taskchute-tree__children {
+  position: relative;
+  margin-left: var(--taskchute-tree-indent);
+  padding-left: var(--taskchute-tree-gap);
+}
+
+.taskchute-tree__children > .taskchute-tree__item {
+  position: relative;
+}
+
+/* The elbow hangs off the row, so it always meets the row's vertical middle
+   whatever the row's height. The line is centred on the parent's toggle. */
+.taskchute-tree__children > .taskchute-tree__item > .taskchute-tree__row {
+  position: relative;
+}
+
+.taskchute-tree__children > .taskchute-tree__item > .taskchute-tree__row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: calc(-1 * var(--taskchute-tree-gap) - var(--taskchute-tree-line-width) / 2);
+  /* Stops short of the toggle, whose hover fill starts at the row's padding. */
+  width: calc(
+    var(--taskchute-tree-gap) + min(var(--taskchute-tree-pad), var(--taskchute-tree-reach)) - var(--taskchute-tree-clearance)
+  );
+  height: calc(50% + var(--taskchute-tree-line-width) / 2);
+  border-left: var(--taskchute-tree-line-width) solid var(--taskchute-tree-line);
+  border-bottom: var(--taskchute-tree-line-width) solid var(--taskchute-tree-line);
+  border-bottom-left-radius: 6px;
+  pointer-events: none;
+}
+
+/* With nothing to open (or no toggles at all), the elbow runs on toward the content. */
+.taskchute-tree__children > .taskchute-tree__item.is-leaf > .taskchute-tree__row::before,
+.taskchute-tree.is-fixed .taskchute-tree__children > .taskchute-tree__item > .taskchute-tree__row::before {
+  width: calc(
+    var(--taskchute-tree-gap) + min(var(--taskchute-tree-content), var(--taskchute-tree-reach)) -
+      var(--taskchute-tree-clearance)
+  );
+}
+
+.taskchute-tree__children > .taskchute-tree__item:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(-1 * var(--taskchute-tree-gap) - var(--taskchute-tree-line-width) / 2);
+  border-left: var(--taskchute-tree-line-width) solid var(--taskchute-tree-line);
+  pointer-events: none;
+}
+
+/* The project dialog's spacing, on one scale (4 / 8 / 12 / 24 / 32):
+   24px between fields, 4px from a label to its help, 12px from the help to
+   the control, 32px before the buttons. */
+.project-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  padding-top: 8px;
+}
+
+.project-edit-form .form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+}
+
+/* `> label`, not `.form-label`: the routine dialog's hidden heading must stay
+   the last word over every form-label rule (style-regressions). */
+.project-edit-form .form-group > label {
+  margin: 0;
+  font-weight: var(--font-semibold);
+}
+
+.project-edit-form .form-group > .form-input,
+.project-edit-form .form-group > .project-goal-links {
+  margin-top: 8px;
+}
+
+/* The project's tasks in its "Edit" dialog, subtasks indented under theirs. */
+.project-edit-tasks__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size-4-1);
+  max-height: 16em;
+  overflow-y: auto;
+}
+
+.project-edit-tasks__item {
+  display: flex;
+  align-items: center;
+  gap: var(--size-4-2);
+  padding-inline-start: calc(var(--project-edit-task-depth, 0) * var(--size-4-5));
+}
+
+.project-edit-tasks__name {
+  flex: 1;
+  min-width: 0;
+}
+
+.project-edit-tasks__item.is-removed .project-edit-tasks__name {
+  text-decoration: line-through;
+  opacity: 0.6;
+}
+
+.project-edit-tasks__empty {
+  color: var(--text-muted);
+}
+
+/* A task added here: its name field, the project it leaves (or "New"), and "Undo". */
+.project-edit-tasks__added-from {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.project-edit-tasks__add {
+  margin-top: var(--size-4-2);
+}
+
+.project-edit-modal .modal-button-container {
+  margin-top: 32px;
+}
+
+/* LEV-426: the goal tree. No "← → Goals ⋯" bar under the tab, like the
+   project board (which draws straight into its container). */
+.goal-tree-view > .view-header {
+  display: none;
+}
+
+.goal-tree-view .view-content {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  /* The same margins as the project board. */
+  padding: 24px max(24px, env(safe-area-inset-right, 0px)) 24px max(24px, env(safe-area-inset-left, 0px));
+}
+
+/* The tree scrolls on its own; the "Refine goal" terminal sits under it (LEV-433). */
+.goal-tree-view__tree {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+.goal-tree-view__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  /* Room between "Create goal" and the first goal row, as under the project board's heading. */
+  margin-bottom: 20px;
+}
+
+.goal-tree-view__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* LEV-495: the filter, one icon at the top right. It lights while the tree
+   is narrowed; its panel holds the conditions as chips, applied at once. */
+.goal-tree-filter {
+  /* The panel hangs from the icon, against its right edge. */
+  position: relative;
+  display: flex;
+}
+
+.goal-tree-filter__button {
+  position: relative;
+}
+
+.goal-tree-filter__button.is-open {
+  background-color: var(--background-modifier-hover);
+}
+
+/* Lit while the tree is narrowed. */
+.goal-tree-filter__button.is-active {
+  background-color: var(--background-modifier-hover);
+  color: var(--text-accent);
+}
+
+.goal-tree-filter__dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--interactive-accent);
+}
+
+.goal-tree-filter__panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: var(--layer-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: max-content;
+  max-width: min(360px, calc(100vw - 32px));
+  padding: 14px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-primary);
+  box-shadow: var(--shadow-s);
+}
+
+.goal-tree-filter__heading {
+  margin-bottom: 6px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.goal-tree-filter__options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.goal-tree-filter__choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: auto;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: var(--font-ui-small);
+}
+
+.goal-tree-filter__choice.is-selected {
+  box-shadow: inset 0 0 0 1px var(--interactive-accent);
+  color: var(--text-accent);
+}
+
+.goal-tree-filter__choice-icon {
+  display: inline-flex;
+}
+
+.goal-tree-filter__choice-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.goal-tree-filter__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--background-modifier-border);
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.goal-tree-filter__clear {
+  margin-left: auto;
+  color: var(--text-normal);
+}
+
+.goal-tree-view__message {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 24px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.goal-tree-view__hint {
+  max-width: 40em;
+}
+
+/* The lines and folding come from the shared tree (.taskchute-tree). */
+.goal-tree {
+  /* Kept small: the line stops before the row, so every pixel here sits between the line and the name. */
+  --taskchute-tree-pad: 4px;
+  --taskchute-tree-gap: 20px;
+  /* A row with a toggle takes its fill from the row's edge, so its line stops before the row. */
+  --taskchute-tree-reach: 0px;
+  margin-top: 8px;
+}
+
+.goal-tree__row {
+  /* Where the hover fill starts, from the row's left edge. */
+  --goal-tree-fill-start: 0px;
+  position: relative;
+  /* The fill below is drawn under the row's content, not under the view. */
+  isolation: isolate;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: 32px;
+  padding: 4px 8px 4px var(--taskchute-tree-pad);
+  border-radius: var(--radius-s);
+}
+
+/* The hover fill is a layer of its own, so a row with nothing to open can
+   start it at the name and let the line run up to the name. */
+.goal-tree__row::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 var(--goal-tree-fill-start);
+  z-index: -1;
+  border-radius: var(--radius-s);
+  pointer-events: none;
+}
+
+.goal-tree__row:hover::after {
+  background: var(--background-modifier-hover);
+}
+
+/* A row with nothing to open has only an empty space where the toggle would be:
+   the line runs across it to the name, and the fill starts there. */
+.goal-tree .taskchute-tree__item.is-leaf > .goal-tree__row {
+  --taskchute-tree-reach: 999px;
+  --taskchute-tree-content: calc(var(--taskchute-tree-pad) + var(--taskchute-tree-toggle));
+  --goal-tree-fill-start: var(--taskchute-tree-content);
+}
+
+.goal-tree__row--goal {
+  font-weight: 600;
+  /* The row itself is dragged with a mouse; a press-and-move must not select its text. */
+  user-select: none;
+}
+
+.goal-tree__row--project,
+.goal-tree__row--task {
+  user-select: none;
+}
+
+/* The toggle sits right after the line; the name follows the toggle closely. */
+.goal-tree__row > .taskchute-tree__toggle,
+.goal-tree__row > .taskchute-tree__spacer {
+  margin-right: -4px;
+}
+
+/* Drag and drop (LEV-426): a desktop drags the row; a touch screen gets a grip,
+   so a swipe on the row still scrolls the list. Where the row will land. */
+.goal-tree__grip {
+  --taskchute-icon-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  margin-left: -4px;
+  color: var(--text-faint);
+  cursor: grab;
+  touch-action: none;
+}
+
+.goal-tree__grip svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* Where it lands: one line for "before" / "after" (from the depth it will sit
+   at), a frame around the row that becomes the parent for "inside". No copy
+   of the dragged row, and the dragged row stays as it is. */
+.goal-tree__drop-line {
+  position: fixed;
+  z-index: var(--layer-popover);
+  height: 2px;
+  border-radius: 1px;
+  background: var(--interactive-accent);
+  pointer-events: none;
+}
+
+.goal-tree__row.is-drop-inside {
+  box-shadow: inset 0 0 0 2px var(--interactive-accent);
+}
+
+/* Plan C: "AI ▾", "+" (or "☀" on a task) and "⋯" at the right of every row,
+   always shown, in the same columns down the tree. */
+.goal-tree__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--size-4-1);
+}
+
+.goal-tree__slot {
+  display: inline-block;
+  width: 22px;
+  height: 22px;
+}
+
+.goal-tree__today-button {
+  width: 22px;
+  height: 22px;
+  padding: 0 2px;
+  color: var(--text-faint);
+}
+
+.goal-tree__today-button.is-today {
+  background: var(--color-pink);
+  color: var(--text-on-accent);
+}
+
+.goal-tree__count {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+/* The goal's "Edit" dialog: the chosen projects above the name search, each with ×. */
+/* The chosen projects, one a line: the same rows as the project dialog's tasks. */
+.goal-form-projects__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size-4-1);
+  max-height: 16em;
+  overflow-y: auto;
+}
+
+.goal-form-projects__item {
+  display: flex;
+  align-items: center;
+  gap: var(--size-4-2);
+}
+
+.goal-form-projects__name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.goal-form-projects__note {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.goal-form-projects__empty {
+  color: var(--text-muted);
+}
+
+.goal-form-projects__search {
+  margin-top: var(--size-4-2);
+}
+
+.goal-tree__add-child,
+.goal-tree__add-task {
+  width: 22px;
+  height: 22px;
+  padding: 0 2px;
+  color: var(--text-muted);
+}
+
+.goal-tree__ai {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 22px;
+  padding: 0 var(--size-4-1) 0 var(--size-4-2);
+  border: 1px solid var(--interactive-accent);
+  border-radius: var(--radius-s);
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-accent);
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-semibold);
+}
+
+.goal-tree__ai:hover {
+  background: var(--background-modifier-hover);
+}
+
+.goal-tree__more {
+  display: inline-flex;
+  align-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0 2px;
+  color: var(--text-muted);
+}
+
+.goal-tree__caret {
+  display: inline-flex;
+}
+
+.goal-tree__caret svg {
+  width: 12px;
+  height: 12px;
+}
+
+.goal-tree__name {
+  flex: 1 1 12em;
+  min-width: 0;
+  color: var(--text-normal);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+/* A task's name with its "☀ Today" mark right after it. */
+.goal-tree__title {
+  display: flex;
+  flex: 1 1 12em;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.goal-tree__title > .goal-tree__name {
+  flex: 0 1 auto;
+}
+
+.goal-tree__name:hover {
+  text-decoration: underline;
+}
+
+.goal-tree__status,
+.goal-tree__inherited {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.goal-tree__status.is-in-progress {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  font-size: var(--font-ui-smaller);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+/* "☀ Today" beside a task's name: an outline, so the filled ☀ button stays the one to press (plan 2). */
+.goal-tree__today {
+  padding: 0 8px;
+  border: 1px solid var(--color-pink);
+  border-radius: 999px;
+  color: var(--color-pink);
+  font-size: var(--font-ui-smaller);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.goal-tree__status.is-done {
+  text-decoration: line-through;
+}
+
+/* A goal's state is the row's one coloured mark: outlined, so it reads at a glance without competing with the name. */
+.goal-tree__row--goal .goal-tree__status {
+  border: 1px solid var(--background-modifier-border);
+  background: transparent;
+  text-decoration: none;
+}
+
+.goal-tree__row--goal .goal-tree__status.is-in-progress {
+  border-color: var(--color-blue);
+  background: rgba(var(--color-blue-rgb), 0.12);
+  color: var(--color-blue);
+}
+
+.goal-tree__row--goal .goal-tree__status.is-done {
+  border-color: var(--color-green);
+  background: rgba(var(--color-green-rgb), 0.12);
+  color: var(--color-green);
+}
+
+.goal-tree__due {
+  min-width: 8em;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* LEV-432: "Upgrade to Pro" at AI entry points. */
+.taskchute-pro-upgrade {
+  position: relative;
+  display: flex;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--interactive-accent);
+  border-radius: var(--radius-m);
+  background: var(--background-secondary);
+}
+
+.taskchute-pro-upgrade.is-dismissible {
+  padding-right: 40px;
+}
+
+.taskchute-pro-upgrade__body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.taskchute-pro-upgrade__title {
+  font-weight: 600;
+}
+
+.taskchute-pro-upgrade__message {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.taskchute-pro-upgrade__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.taskchute-pro-upgrade__dismiss {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+}
+
+.task-type-option--pro::after {
+  content: "Pro";
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  font-size: var(--font-ui-smaller);
+}
+
+/* Plan C (2026-12-02): the goal, project and recipe of a new AI task, one row each. */
+.ai-task-links {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* A row per kind: icon, label, a search box with Obsidian's dropdown, and ×. */
+.ai-task-link.hidden,
+.ai-task-link-row__clear.hidden {
+  display: none;
+}
+
+.ai-task-link-row {
+  display: grid;
+  /* The label takes its own width, so the text starts just after it. */
+  grid-template-columns: 1.5em auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 4px 6px 4px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-primary);
+}
+
+.ai-task-link-row:focus-within {
+  border-color: var(--interactive-accent);
+}
+
+.ai-task-link-row__label {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.ai-task-link-row__input[type="text"] {
+  width: 100%;
+  min-width: 0;
+  padding: 2px 8px;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ai-task-link-row__input[type="text"]:focus,
+.ai-task-link-row__input[type="text"]:focus-visible {
+  box-shadow: none;
+}
+
+.ai-task-link-row.is-set .ai-task-link-row__input {
+  font-weight: 500;
+}
+
+/* Obsidian's dropdown under a row; its place and width are set from the
+   row's box when it opens (AiTaskLinkRows). */
+.suggestion-container.ai-task-link-suggest {
+  min-width: 0;
+  max-width: none;
+}
+
+/* The dropdown's candidates: parents, name, one-line summary. */
+.ai-task-link-suggest__context {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.ai-task-link-suggest__item.is-empty {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+/* "+ Create “…” as a new …" at the end of the list. */
+.ai-task-link-suggest__item.is-create {
+  color: var(--text-accent);
+}
+
+.is-phone .ai-task-link-row {
+  grid-template-columns: 1.5em minmax(0, 1fr) auto;
+}
+
+.is-phone .ai-task-link-row__label {
+  display: none;
+}
+
+/* The goal tree's task "Edit": the day as three choices, a date field for the last. */
+.task-edit-date__choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.task-edit-date__choice.is-active {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.task-edit-date__input {
+  margin-top: 6px;
+}
+
+/* Only "Pick a date" uses the field: hidden for "Today" and "No date". */
+.task-edit-date__input.hidden {
+  display: none;
+}

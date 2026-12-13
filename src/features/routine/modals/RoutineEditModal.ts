@@ -1,7 +1,7 @@
 import { App, Modal, Notice, TFile } from 'obsidian'
 
-import { t, getCurrentLocale } from "../../../i18n"
-import { DATE_FORMAT_DISPLAY } from "../../../constants"
+import { t, getCurrentLocale, type ScopedKey, type Variables } from "@/i18n"
+import { DATE_FORMAT_DISPLAY } from "@/constants"
 
 import {
   RoutineFrontmatter,
@@ -9,20 +9,27 @@ import {
   RoutineWeek,
   TaskChutePluginLike,
   RoutineType,
-} from "../../../types"
-import { TaskValidator } from "../../core/services/TaskValidator"
+} from "@/types"
+import { TaskValidator } from "@/features/core/services/TaskValidator"
 import {
   getScheduledTime,
   setScheduledTime,
-} from "../../../utils/fieldMigration"
-import { getToday } from "../../../utils/date"
+} from "@/utils/fieldMigration"
+import { getToday } from "@/utils/date"
 import { applyRoutineFrontmatterMerge, resolveTargetDateOnDisable } from "../utils/RoutineFrontmatterUtils"
-import { attachCalendarButtonIcon } from "../../../ui/components/iconUtils"
-import { createModalFooter } from "../../../ui/components/modalFooter"
+import { attachCalendarButtonIcon } from "@/ui/components/iconUtils"
+import { createModalFooter } from "@/ui/components/modalFooter"
 import {
   createObsidianTaskLinkFields,
   type ObsidianTaskLinkFieldsController,
-} from "../../ai-task/ui/ObsidianTaskLinkFields"
+} from "@/features/ai-task/ui/ObsidianTaskLinkFields"
+import { evaluateAiTaskAvailability } from "@/features/ai-task/availability"
+import { shouldOfferProUpgrade } from "@/features/license/ui/ProUpgradePrompt"
+import { applyTaskActionsToFrontmatter } from "@/features/task-actions/TaskActionsConfig"
+import {
+  createTaskActionsFields,
+  type TaskActionsFieldsController,
+} from "@/features/task-actions/ui/TaskActionsFields"
 
 interface TaskChuteViewLike {
   reloadTasksAndRestore?(options?: { runBoundaryCheck?: boolean }): unknown
@@ -55,6 +62,7 @@ export default class RoutineEditModal extends Modal {
   private monthdayOutsideClickHandler: ((event: MouseEvent) => void) | null = null
   private monthdayOutsideClickDocument: Document | null = null
   private obsidianTaskLinkFields: ObsidianTaskLinkFieldsController | null = null
+  private taskActionsFields: TaskActionsFieldsController | null = null
 
   constructor(
     app: App,
@@ -71,9 +79,9 @@ export default class RoutineEditModal extends Modal {
   }
 
   private tv(
-    key: string,
+    key: ScopedKey<'routineEdit'>,
     fallback: string,
-    vars?: Record<string, string | number>,
+    vars?: Variables,
   ): string {
     return t(`routineEdit.${key}`, fallback, vars)
   }
@@ -86,7 +94,7 @@ export default class RoutineEditModal extends Modal {
   }
 
   private getWeekOptions(): Array<{ value: RoutineWeek; label: string }> {
-    const keyMap: Record<string, string> = {
+    const keyMap: Record<string, ScopedKey<"routineEdit">> = {
       "1": "weekOptions.first",
       "2": "weekOptions.second",
       "3": "weekOptions.third",
@@ -131,6 +139,7 @@ export default class RoutineEditModal extends Modal {
   onClose(): void {
     this.obsidianTaskLinkFields?.destroy()
     this.obsidianTaskLinkFields = null
+    this.taskActionsFields = null
     if (this.monthdayOutsideClickHandler) {
       const listenerDocument = this.monthdayOutsideClickDocument ?? activeDocument
       listenerDocument.removeEventListener(
@@ -400,10 +409,26 @@ export default class RoutineEditModal extends Modal {
         initialValue: frontmatter.obsidian_sync,
         excludePath: this.file.path,
         taskFolderPath: this.plugin.pathManager?.getTaskFolderPath?.(),
-        translate: (key, fallback) =>
-          this.tv(`obsidianLink.${key}`, fallback),
       })
     }
+
+    // LEV-338: e.g. a daily stand-up that opens the meeting when it starts.
+    this.taskActionsFields = createTaskActionsFields({
+      parent: form,
+      app: this.app,
+      frontmatter: frontmatter,
+      // Lightweight plugin stand-ins can come without settings.
+      aiAvailability: (this.plugin as Partial<TaskChutePluginLike>).settings
+        ? evaluateAiTaskAvailability(this.plugin)
+        : { available: false, reason: "disabled" },
+      taskFolderPath: this.plugin.pathManager?.getTaskFolderPath?.(),
+      excludePath: this.file.path,
+      showHeading: true,
+      proUpgrade:
+        (this.plugin as Partial<TaskChutePluginLike>).settings && shouldOfferProUpgrade(this.plugin)
+          ? { app: this.app, pluginId: this.plugin.manifest.id }
+          : null,
+    })
 
     // Cancel is declared first so the row reads Cancel-then-Save like every
     // other dialog; this one used to build them the other way round.
@@ -431,6 +456,8 @@ export default class RoutineEditModal extends Modal {
         const errors: string[] = []
         const obsidianTaskLinkError = this.obsidianTaskLinkFields?.validate()
         if (obsidianTaskLinkError) errors.push(obsidianTaskLinkError)
+        const taskActionsError = this.taskActionsFields?.validate()
+        if (taskActionsError) errors.push(taskActionsError)
         const routineType = this.normalizeRoutineType(typeSelect.value)
         const interval = Math.max(1, Number(intervalInput.value || 1))
         if (!Number.isFinite(interval) || interval < 1) {
@@ -635,6 +662,12 @@ export default class RoutineEditModal extends Modal {
               fm.obsidian_sync = obsidianTaskLink
             } else {
               delete fm.obsidian_sync
+            }
+            if (this.taskActionsFields) {
+              applyTaskActionsToFrontmatter(
+                fm,
+                this.taskActionsFields.getValue(),
+              )
             }
 
             // Notify only when target_date is truly removed from final frontmatter

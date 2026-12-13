@@ -1,3 +1,4 @@
+import { isGoalFeatureEnabled } from '@/features/goal/GoalConfig'
 import NavigationSectionController, {
   NavigationSection,
   NavigationSectionHost,
@@ -91,10 +92,14 @@ export default class NavigationController {
       { key: 'routine', label: this.view.tv('navigation.routine', 'Routine'), icon: '🔄' },
       { key: 'review', label: this.view.tv('navigation.review', 'Review'), icon: '📋' },
       { key: 'log', label: this.view.tv('navigation.log', 'Log'), icon: '📊' },
+      // LEV-426: Goals, then Projects, then Recipes.
+      ...(isGoalFeatureEnabled(this.view.plugin.settings)
+        ? [{ key: 'goals' as const, label: this.view.tv('navigation.goals', 'Goals'), icon: '🎯' }]
+        : []),
+      { key: 'projects', label: this.view.tv('navigation.projects', 'Projects'), icon: '📁' },
       ...(this.isRecipeFeatureEnabled()
         ? [{ key: 'recipes' as const, label: this.view.tv('navigation.recipes', 'Recipes'), icon: '📄' }]
         : []),
-      { key: 'projects', label: this.view.tv('navigation.projects', 'Projects'), icon: '📁' },
       { key: 'settings', label: this.view.tv('navigation.settings', 'Settings'), icon: '⚙️' },
     ]
 
@@ -126,12 +131,16 @@ export default class NavigationController {
     }
   }
 
+  // The state follows the panel however it opened or closed (a menu item, the
+  // overlay), so the next ☰ always toggles from what is on screen.
   openNavigation(): void {
+    this.view.navigationState.isOpen = true
     this.view.navigationPanel?.classList.remove('navigation-panel-hidden')
     this.view.navigationOverlay?.classList.remove('navigation-overlay-hidden')
   }
 
   closeNavigation(): void {
+    this.view.navigationState.isOpen = false
     this.view.navigationPanel?.classList.add('navigation-panel-hidden')
     this.view.navigationOverlay?.classList.add('navigation-overlay-hidden')
   }

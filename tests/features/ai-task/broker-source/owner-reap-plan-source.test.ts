@@ -1,10 +1,11 @@
 import { createContext, runInContext } from 'vm'
 
-import { OWNER_REAP_PLAN_SOURCE } from '../../../../src/features/ai-task/services/broker-source/OwnerReapPlanSource'
-import { OWNER_SENTINEL_PROBE_SOURCE } from '../../../../src/features/ai-task/services/broker-source/OwnerSentinelProbeSource'
-import { POSIX_PROCESS_SNAPSHOT_SOURCE } from '../../../../src/features/ai-task/services/broker-source/PosixProcessSnapshotSource'
-import { TERMINAL_SESSION_OWNER_WATCHDOG_SOURCE } from '../../../../src/features/ai-task/services/TerminalSessionOwnerWatchdogSource'
+import { OWNER_REAP_PLAN_SOURCE } from '@/features/ai-task/services/broker-source/OwnerReapPlanSource'
+import { OWNER_SENTINEL_PROBE_SOURCE } from '@/features/ai-task/services/broker-source/OwnerSentinelProbeSource'
+import { POSIX_PROCESS_SNAPSHOT_SOURCE } from '@/features/ai-task/services/broker-source/PosixProcessSnapshotSource'
+import { TERMINAL_SESSION_OWNER_WATCHDOG_SOURCE } from '@/features/ai-task/services/TerminalSessionOwnerWatchdogSource'
 import { LSTART, LSTART_EPOCH_MS } from './psSnapshots'
+import { stripCommentLines } from '@/features/ai-task/services/broker-source/EmbeddedProgramSource'
 
 /**
  * The watchdog's reap reasoning, exercised as the pure function it now is.
@@ -86,6 +87,13 @@ const plan = context as unknown as {
     sessionGuardAlive: boolean
     trustworthy: boolean
   }) => string
+  planReapGiveUp: (summary: {
+    listed: boolean
+    matching: number
+    unknown: boolean
+    sessionGuardAlive: boolean
+    trustworthy: boolean
+  }) => boolean
   reapRetryDelayMs: (elapsedMs: number) => number
   resolveUnprovenSentinel: (
     identity: Identity | null,
@@ -135,9 +143,9 @@ const classify = (overrides: Record<string, unknown> = {}): Verdict =>
   })
 
 describe('reap plan fragment composition', () => {
-  test('the shipped watchdog program embeds the fragment verbatim', () => {
+  test('the shipped watchdog program embeds the fragment verbatim, comment lines aside', () => {
     expect(TERMINAL_SESSION_OWNER_WATCHDOG_SOURCE).toContain(
-      OWNER_REAP_PLAN_SOURCE,
+      stripCommentLines(OWNER_REAP_PLAN_SOURCE),
     )
   })
 
@@ -525,6 +533,35 @@ describe('planReapOutcome', () => {
     ['a record could not be read', { trustworthy: false }],
   ])('retries while %s', (_name, overrides) => {
     expect(plan.planReapOutcome(summary(overrides))).toBe('retry')
+  })
+})
+
+// LEV-378: a record file the watchdog will not read is never parsed, so
+// nothing in it can ever be reaped. When it is the only thing between the
+// session and 'cleanup', waiting cannot change the answer; anything else keeps
+// the watchdog trying.
+describe('planReapGiveUp', () => {
+  const summary = (overrides = {}) => ({
+    listed: true,
+    matching: 0,
+    unknown: false,
+    sessionGuardAlive: false,
+    trustworthy: false,
+    ...overrides,
+  })
+
+  test('may give up when an unreadable record is all that is left', () => {
+    expect(plan.planReapGiveUp(summary())).toBe(true)
+  })
+
+  test.each([
+    ['something was just signalled', { matching: 1 }],
+    ['an owner is unknown, as when ps fails', { unknown: true }],
+    ['the guard is still finishing its own cleanup', { sessionGuardAlive: true }],
+    ['every record was read (cleanup decides)', { trustworthy: true }],
+    ['the record directory could not even be listed', { listed: false }],
+  ])('never while %s', (_name, overrides) => {
+    expect(plan.planReapGiveUp(summary(overrides))).toBe(false)
   })
 })
 
